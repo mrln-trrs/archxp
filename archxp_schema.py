@@ -43,7 +43,7 @@ class DatabaseManager:
             self.db_path = db_path
             
     def get_connection(self):
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15) # Aumentar timeout a 15 segundos
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA journal_mode = WAL;") 
         conn.execute("PRAGMA synchronous = NORMAL;")

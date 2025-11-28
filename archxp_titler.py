@@ -48,24 +48,43 @@ class TitleGenerator:
 
     def _heuristic_title(self, ngrams, structural_candidates):
         """
-        Algoritmo Estadístico Mejorado (v2.0)
-        Intenta reconstruir una frase coherente uniendo n-gramas.
+        Algoritmo Estadístico Mejorado (v2.1)
+        Intenta reconstruir una frase coherente uniendo los n-gramas más relevantes.
         """
         # 1. Prioridad: Candidatos Estructurales (Visualmente destacados en el doc)
         for cand in structural_candidates:
             clean = re.sub(r'[^\w\s]', '', cand).strip()
             # Filtro: Longitud decente, no es solo números
-            if 10 < len(clean) < 60 and not clean.replace(' ','').isdigit():
+            if 10 < len(clean) < 80 and not clean.replace(' ','').isdigit():
                 return clean.title()
 
-        # 2. Fallback: Construcción desde N-gramas (Semántica)
+        # 2. Fallback: Construcción desde N-gramas (Lógica de Recomposición)
         if not ngrams: return "Documento_Procesado"
 
-        # Buscar el N-grama "semilla" (el más largo y descriptivo)
-        seed = ngrams[0] # Asumimos que vienen ordenados por importancia del Engine
+        # Tomamos los 5 n-gramas más importantes como base para el título.
+        top_candidates = ngrams[:5]
+        
+        # Lógica de unión: Empezamos con el más importante y vemos si los otros
+        # pueden extenderlo de forma lógica.
+        title_parts = top_candidates[0].split()
+
+        for cand in top_candidates[1:]:
+            cand_parts = cand.split()
+            # Si el candidato empieza con la última palabra del título actual, lo unimos.
+            if title_parts[-1] == cand_parts[0]:
+                title_parts.extend(cand_parts[1:])
+            # Si el candidato termina con la primera palabra del título actual, lo anteponemos.
+            elif title_parts[0] == cand_parts[-1]:
+                title_parts = cand_parts[:-1] + title_parts
         
         # Limpieza cosmética
-        title = seed.title()
+        title = " ".join(title_parts)
+        
+        # Si la recomposición no funcionó, usamos el n-grama más largo de los top 5.
+        if len(title.split()) <= len(ngrams[0].split()):
+             title = max(top_candidates, key=len)
+
+        title = title.title()
         
         # Reglas de legibilidad
         # Si termina en preposición, cortarla (ej: "Informe De Gestion De" -> "Informe De Gestion")

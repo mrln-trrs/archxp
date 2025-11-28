@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-INTERFAZ GRÁFICA MAESTRA - ARCHXP.AI (STABLE v1.7)
+INTERFAZ GRÁFICA MAESTRA - ARCHXP.AI (v1.8 - DIAGNOSTICS)
 --------------------------------------------------
 Correcciones:
 - Ventana de Configuración modal (QDialog) para asegurar funcionamiento.
 - Integración con Motor Diverso.
+- Consola de diagnóstico en tiempo real.
 """
 
-import sys, os, json, winreg
+import sys, os, json, winreg, logging
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFileDialog, QTableWidget, QTableWidgetItem, QProgressBar, QTextEdit, QHeaderView, QFrame, QCheckBox, QSplitter, QLineEdit, QMessageBox, QGroupBox, QFormLayout, QTabWidget, QPlainTextEdit, QDialog)
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QIcon, QFont, QColor
@@ -15,7 +16,12 @@ from PySide6.QtGui import QIcon, QFont, QColor
 from archxp_ingestor import IngestionManager
 from archxp_fileops import FileManager
 from archxp_schema import DatabaseManager
+from archxp_brain import CognitiveGraph # Importar el cerebro
 from archxp_logic import FolderLogic
+from archxp_logger import setup_logging, QtLogHandler
+from archxp_cluster import DocumentClusterer # <-- 1. Importar el nuevo módulo
+
+logger, log_format = setup_logging()
 
 # --- TEMA (Mismo código) ---
 def is_windows_dark_mode():
@@ -46,28 +52,47 @@ QTabBar::tab:selected {{ background: {CURRENT_THEME['accent']}; color: white; }}
 """
 
 class ScanWorker(QThread):
-    progress = Signal(str); finished = Signal(dict)
+    finished = Signal(dict)
     def __init__(self, f, db): super().__init__(); self.f=f; self.db=db
     def run(self):
         try:
-            self.progress.emit(f"🚀 Scan Inteligente en: {self.f}")
             ingestor = IngestionManager(self.db)
+            logger.info(f"🚀 Iniciando Scan Inteligente en: {self.f}")
             ingestor.scan_directory(self.f)
             self.finished.emit(ingestor.stats)
         except Exception as e: self.progress.emit(f"❌ {e}")
 
 class ExecutionWorker(QThread):
     log_signal = Signal(str); finished_signal = Signal(int)
-    def __init__(self, tasks, base, db): super().__init__(); self.tasks=tasks; self.base=base; self.file_ops=FileManager(db); self.db_path=db
+    def __init__(self, tasks, base, db): 
+        super().__init__()
+        self.tasks=tasks
+        self.base=base
+        self.db_path=db
+        # Instancias propias para el hilo
+        self.file_ops = None
+        self.db_manager = None
+        self.brain = CognitiveGraph(self.db_manager)
+
     def run(self):
-        cnt = 0; conn = DatabaseManager(self.db_path).get_connection()
+        self.db_manager = DatabaseManager(self.db_path)
+        self.file_ops = FileManager(self.db_path)
+        self.brain = CognitiveGraph(self.db_manager)
+        cnt = 0; conn = self.db_manager.get_connection()
         for t in self.tasks:
             full = os.path.join(self.base, t['target_folder'])
             ok, msg, _ = self.file_ops.safe_move_file(t['file_id'], t['src'], full, t['new_name'])
             if ok:
                 self.log_signal.emit(f"✔ OK: {os.path.basename(t['src'])}")
                 cnt += 1
-                conn.execute("UPDATE knowledge_index SET is_gold_standard=1, inferred_title=?, inferred_category=? WHERE file_id=?", (t['new_name'], t['target_folder'], t['file_id']))
+                
+                # --- APRENDIZAJE POR CONFIRMACIÓN (v2.0) ---
+                # Cualquier acción confirmada por el usuario es un refuerzo positivo.
+                # Usamos learn_from_correction para dar un impulso fuerte y directo.
+                logger.info(f"Reforzando aprendizaje para file_id {t['file_id']}. Categoría confirmada: {t['target_folder'].split(os.sep)[0]}")
+                self.brain.learn_from_correction(t['ngrams'], t['target_folder'].split(os.sep)[0])
+
+                conn.execute("UPDATE knowledge_index SET is_gold_standard=1, inferred_title=?, inferred_category=? WHERE file_id=?", (t['new_name'], t['target_folder'], t['file_id'])) # Marcado como verificado
                 conn.commit()
             else: self.log_signal.emit(f"❌ {msg}")
         conn.close(); self.file_ops.prune_empty_folders(self.base); self.finished_signal.emit(cnt)
@@ -181,10 +206,11 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
 class ArchxpApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Archxp.ai - Configurable v1.7")
+        self.setWindowTitle("Archxp.ai - Diagnostic v1.8")
         self.resize(1500, 950)
         self.db_path = os.path.join(os.getcwd(), "archxp_core.db")
         DatabaseManager(self.db_path).initialize_schema()
+        self.db_manager = DatabaseManager(self.db_path) # <-- Instancia reutilizable
         self.logic = FolderLogic(DatabaseManager(self.db_path))
         self.target_folder = ""; self.all_selected = True
         self.init_ui(); self.apply_styles()
@@ -210,8 +236,20 @@ class ArchxpApp(QMainWindow):
         self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch); self.tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         self.tbl.hideColumn(0); self.tbl.hideColumn(6); self.tbl.setAlternatingRowColors(True)
         self.tbl.itemClicked.connect(self.insp)
-        l_lay.addWidget(self.tbl)
-        self.console = QTextEdit(); self.console.setMaximumHeight(80); self.console.setReadOnly(True); l_lay.addWidget(self.console)
+        
+        # Panel inferior con la consola de diagnóstico
+        bottom_panel = QSplitter(Qt.Vertical)
+        bottom_panel.addWidget(self.tbl)
+        
+        console_widget = QWidget()
+        console_layout = QVBoxLayout(console_widget)
+        console_layout.setContentsMargins(0,5,0,0)
+        console_layout.addWidget(QLabel("📜 Consola de Diagnóstico en Tiempo Real"))
+        self.console = QPlainTextEdit(); self.console.setReadOnly(True); self.console.setFont(QFont("Consolas", 9));
+        console_layout.addWidget(self.console)
+        bottom_panel.addWidget(console_widget)
+        bottom_panel.setSizes([600, 200])
+        l_lay.addWidget(bottom_panel)
         splitter.addWidget(left)
         
         self.ins = QFrame(); self.ins.setObjectName("InspectorPanel"); self.ins.setFixedWidth(450)
@@ -224,43 +262,71 @@ class ArchxpApp(QMainWindow):
         
         i_lay.addStretch(); splitter.addWidget(self.ins); splitter.setSizes([1000, 450]); lay.addWidget(splitter)
 
-    def apply_styles(self): self.setStyleSheet(STYLESHEET)
-    def log(self, m): self.console.append(m)
+    def apply_styles(self): 
+        self.setStyleSheet(STYLESHEET)
+        # Conectar el logger a la GUI
+        handler = QtLogHandler(self)
+        handler.setFormatter(log_format)
+        logger.addHandler(handler)
+        handler.new_record.connect(self.log)
+        logger.info("GUI iniciada y logger conectado.")
+
+    def log(self, m): self.console.appendPlainText(m)
+    
     def sel(self): 
         f = QFileDialog.getExistingDirectory(self, "Sel"); 
-        if f: self.target_folder=f; self.btn_ana.setEnabled(True); self.log(f"📁 {f}")
+        if f: self.target_folder=f; self.btn_ana.setEnabled(True); logger.info(f"Carpeta de trabajo seleccionada: {f}")
+    
     def conf(self): 
         # Se pasa 'self' como parent para centrar la ventana
         SettingsDialog(self.db_path, self).exec()
     
     def scan(self): 
         self.btn_ana.setEnabled(False); self.btn_run.setVisible(False); self.tbl.setRowCount(0)
-        self.w = ScanWorker(self.target_folder, self.db_path); self.w.progress.connect(self.log); self.w.finished.connect(self.done); self.w.start()
+        self.w = ScanWorker(self.target_folder, self.db_path); self.w.finished.connect(self.done); self.w.start()
     
     def done(self, s): self.btn_ana.setEnabled(True); self.btn_tgl.setEnabled(True); self.fill()
     
     def fill(self):
-        conn = DatabaseManager(self.db_path).get_connection(); cur = conn.cursor()
-        cur.execute("SELECT f.id, f.file_name, k.smart_metadata, k.is_gold_standard, k.inferred_title, k.inferred_category FROM library_files f LEFT JOIN knowledge_index k ON f.id=k.file_id WHERE f.status IN ('INDEXED','PENDING')")
-        rows = cur.fetchall(); self.tbl.setRowCount(len(rows))
+        conn = self.db_manager.get_connection(); cur = conn.cursor()
+        # 1. Obtener todos los documentos pendientes
+        cur.execute("""
+            SELECT f.id, f.file_path, f.file_name, k.smart_metadata, k.minhash_signature
+            FROM library_files f 
+            LEFT JOIN knowledge_index k ON f.id=k.file_id 
+            WHERE (k.is_gold_standard IS NULL OR k.is_gold_standard = 0) AND f.file_path LIKE ?
+        """, (self.target_folder + '%',))
+        rows = cur.fetchall()
+        
+        # 2. --- ANÁLISIS GLOBAL POR CLUSTERING ---
+        # El clusterer nos dará sugerencias consistentes para grupos de archivos.
+        clusterer = DocumentClusterer(self.db_manager)
+        clustered_suggestions = clusterer.generate_clustered_suggestions(rows)
+
+        self.tbl.setRowCount(len(rows))
         for i, r in enumerate(rows):
-            is_gold = r['is_gold_standard'] == 1
-            if is_gold and r['inferred_title']:
-                tgt, name, conf, bg = r['inferred_category'], r['inferred_title'], "100% (Verif)", QColor(CURRENT_THEME['success']); bg.setAlpha(30)
-            else:
+            # 3. Usar la sugerencia del clúster si existe, si no, la individual
+            suggestion = clustered_suggestions.get(r['id'])
+            if suggestion:
+                res = suggestion
+            else: # Fallback por si un archivo no entró en el clustering
                 res = self.logic.suggest_organization(r['file_name'], r['smart_metadata'])
-                tgt, name = res['target_folder'], res['new_name']
-                meta = json.loads(r['smart_metadata'] or "{}"); sc = meta.get('identity', {}).get('confidence_score', 0)
-                conf, bg = f"{sc}%", QColor(CURRENT_THEME['bg_main'])
+
+            tgt, name = res['target_folder'], res['new_name']
+            meta = json.loads(r['smart_metadata'] or "{}"); sc = meta.get('identity', {}).get('confidence_score', 0)
+            conf, bg = f"{sc}%", QColor(CURRENT_THEME['bg_main'])
             
             self.tbl.setItem(i,0,QTableWidgetItem(str(r['id'])))
-            self.tbl.setItem(i,1,QTableWidgetItem(r['file_name']))
-            it_c = QTableWidgetItem(tgt); it_c.setBackground(bg); self.tbl.setItem(i,2,it_c)
+            it_path = QTableWidgetItem(r['file_name']); it_path.setData(Qt.UserRole, r['file_path']); self.tbl.setItem(i,1,it_path)
+            it_c = QTableWidgetItem(tgt); it_c.setBackground(bg); it_c.setData(Qt.UserRole, tgt); self.tbl.setItem(i,2,it_c) # Guardar sugerencia original
             it_n = QTableWidgetItem(name); it_n.setBackground(bg); self.tbl.setItem(i,3,it_n)
             self.tbl.setItem(i,4,QTableWidgetItem(conf))
             cw = QWidget(); chk = QCheckBox(); chk.setChecked(True); hl = QHBoxLayout(cw); hl.addWidget(chk); hl.setAlignment(Qt.AlignCenter); hl.setContentsMargins(0,0,0,0); self.tbl.setCellWidget(i,5,cw)
             self.tbl.setItem(i,6,QTableWidgetItem(r['smart_metadata']))
-        conn.close(); 
+        conn.close()
+        self.tbl.resizeColumnsToContents()
+        self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch); self.tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        logger.info(f"Tabla actualizada. Mostrando {len(rows)} archivos pendientes de revisión.")
         if rows: self.btn_run.setVisible(True)
 
     def insp(self, item):
@@ -279,10 +345,26 @@ class ArchxpApp(QMainWindow):
         tasks = []
         for i in range(self.tbl.rowCount()):
             if self.tbl.cellWidget(i,5).findChild(QCheckBox).isChecked():
-                tasks.append({"file_id": int(self.tbl.item(i,0).text()), "src": os.path.join(self.target_folder, self.tbl.item(i,1).text()), "target_folder": self.tbl.item(i,2).text(), "new_name": self.tbl.item(i,3).text()})
+                # Comprobar si el usuario editó la categoría
+                original_category = self.tbl.item(i,2).data(Qt.UserRole) # Recuperar sugerencia original
+                current_category = self.tbl.item(i,2).text()
+                was_edited = original_category != current_category
+                
+                # Extraer ngrams para el aprendizaje
+                meta = json.loads(self.tbl.item(i,6).text() or '{}')
+                ngrams = meta.get('context_learning', {}).get('top_50_ngrams', [])
+
+                tasks.append({
+                    "file_id": int(self.tbl.item(i,0).text()),
+                    # Usamos la ruta completa desde la DB para evitar problemas con subcarpetas
+                    # El `item(i,1)` solo tiene el nombre del archivo, no su ruta relativa.
+                    "src": self.tbl.item(i,1).data(Qt.UserRole),
+                    "target_folder": current_category, "new_name": self.tbl.item(i,3).text(),
+                    "was_edited": was_edited, "ngrams": ngrams
+                })
         if not tasks: return
         if QMessageBox.question(self, "Confirmar", f"¿Procesar {len(tasks)}?", QMessageBox.Yes|QMessageBox.No) == QMessageBox.Yes:
             self.btn_run.setEnabled(False)
-            self.ew = ExecutionWorker(tasks, self.target_folder, self.db_path); self.ew.log_signal.connect(self.log); self.ew.finished_signal.connect(lambda: [self.scan(), self.btn_run.setEnabled(True)]); self.ew.start()
+            self.ew = ExecutionWorker(tasks, self.target_folder, self.db_path); self.ew.log_signal.connect(lambda msg: logger.info(f"EJECUCIÓN: {msg}")); self.ew.finished_signal.connect(lambda: [self.scan(), self.btn_run.setEnabled(True)]); self.ew.start()
 
 if __name__ == "__main__": app = QApplication(sys.argv); window = ArchxpApp(); window.show(); sys.exit(app.exec())

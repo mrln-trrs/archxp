@@ -41,15 +41,16 @@ class AdaptiveEngine:
         if all(len(w) < 4 for w in words_tuple): return False
         return True
 
-    def _extract_diverse_ngrams(self, words, top_n=50):
+    def _extract_diverse_ngrams(self, words, n_sizes=[3,4,5], top_n=50):
         """
         Algoritmo de Selección Diversa.
         Evita que 'diseño de sistema' y 'de sistema software' aparezcan juntos.
+        Ahora con tamaños de N-grama y cantidad de resultados configurables.
         """
         candidates = []
         
-        # 1. Generación Masiva (3 a 5 gramos)
-        for n in [3, 4, 5]:
+        # 1. Generación Masiva (configurable, ej: [5] o [3])
+        for n in n_sizes:
             if len(words) < n: continue
             for i in range(len(words) - n + 1):
                 ngram = tuple(words[i:i+n])
@@ -102,6 +103,18 @@ class AdaptiveEngine:
         while len(signature) < self.num_hashes: signature.append(self.max_hash)
         return signature
 
+    def _extract_structural_candidates(self, raw_text):
+        """
+        Extrae posibles títulos del contenido del documento.
+        Heurística: las primeras líneas no vacías y cortas son buenos candidatos.
+        """
+        candidates = []
+        lines = [line.strip() for line in raw_text.split('\n') if line.strip()]
+        for line in lines[:5]: # Analizar las primeras 5 líneas no vacías
+            if 5 < len(line) < 100: # Longitud razonable para un título
+                candidates.append(line)
+        return candidates
+
     def extract_rich_metadata(self, raw_text):
         # Escaneo limitado para metadatos puntuales (Header/Footer)
         sample = raw_text[:5000] + "\n" + raw_text[-2000:]
@@ -117,11 +130,20 @@ class AdaptiveEngine:
         words = clean.split()
         
         # Estrategia de granularidad
-        k = 3 if len(words) < 300 else 5
-        profile = "SNIPPET" if k == 3 else "DOCUMENT"
+        # REGLA: Documentos cortos (<200 palabras) usan trigramas, el resto pentagramas como base.
+        if len(words) < 200:
+            k = 3
+            n_sizes = [3]
+            top_n_count = 50 # Rango 25-50, tomamos el máximo
+            profile = "SNIPPET"
+        else:
+            k = 5
+            n_sizes = [5, 4, 3] # Prioridad a pentagramas, pero permite más cortos si son diversos
+            top_n_count = 150 # Rango 50-150, tomamos el máximo para más riqueza
+            profile = "DOCUMENT"
         
         # 1. Extracción Diversa (El cambio clave)
-        top_ngrams = self._extract_diverse_ngrams(words, top_n=50)
+        top_ngrams = self._extract_diverse_ngrams(words, n_sizes=n_sizes, top_n=top_n_count)
         
         # 2. MinHash basado en los n-gramas de alta calidad
         signature = self._compute_minhash(top_ngrams)
@@ -129,6 +151,9 @@ class AdaptiveEngine:
         # 3. Datos Ricos
         rich = self.extract_rich_metadata(raw_text)
         
+        # 4. Candidatos Estructurales para Título (NUEVO)
+        structural_cands = self._extract_structural_candidates(raw_text)
+
         # 4. Header Visual
         lines = [l.strip() for l in raw_text.split('\n') if len(l.strip()) > 5]
         header = "\n".join(lines[:8])
@@ -154,7 +179,8 @@ class AdaptiveEngine:
             "context_learning": { 
                 "header_extract": header, 
                 "rich_data": rich, 
-                "top_50_ngrams": top_ngrams # Lista completa para lógica
+                "top_50_ngrams": top_ngrams, # Lista completa para lógica
+                "structural_candidates": structural_cands # NUEVO: Para el Titler
             }
         }
         

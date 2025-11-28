@@ -103,3 +103,42 @@ class CognitiveGraph:
             conn.close()
             
         return boosts
+
+    def learn_from_correction(self, ngrams, corrected_category):
+        """
+        Aprende de una corrección manual del usuario.
+        Refuerza la asociación de los n-gramas con la categoría correcta.
+        """
+        if not ngrams or not corrected_category:
+            return
+
+        conn = self.db.get_connection()
+        cursor = conn.cursor()
+        
+        try:
+            for ngram in ngrams:
+                token = ngram.lower().strip()
+                if len(token) < 4: continue
+
+                cursor.execute("SELECT weight_score, associated_category FROM global_concept_graph WHERE concept_token = ?", (token,))
+                row = cursor.fetchone()
+
+                if row:
+                    # Si el concepto existe, lo forzamos a asociarse con la categoría corregida
+                    # y le damos un fuerte impulso de peso.
+                    new_weight = min(1.0, row['weight_score'] + 0.25) # Fuerte bonificación por corrección
+                    cursor.execute("""
+                        UPDATE global_concept_graph 
+                        SET weight_score = ?, associated_category = ?, last_updated_at = CURRENT_TIMESTAMP
+                        WHERE concept_token = ?
+                    """, (new_weight, corrected_category, token))
+                else:
+                    # Si el concepto es nuevo, lo creamos con la categoría correcta y un peso inicial alto.
+                    cursor.execute("""
+                        INSERT INTO global_concept_graph (concept_token, associated_category, weight_score) VALUES (?, ?, 0.75)
+                    """, (token, corrected_category))
+            conn.commit()
+        except Exception as e:
+            print(f"[Brain] Error en aprendizaje por corrección: {e}")
+        finally:
+            conn.close()

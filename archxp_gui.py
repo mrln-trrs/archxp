@@ -65,7 +65,9 @@ class ScanWorker(QThread):
             logger.info(f"🚀 Iniciando Scan Inteligente en: {self.folder} con opciones: {self.scan_options}")
             ingestor.scan_directory(self.folder, self.scan_options)
             self.finished.emit(ingestor.stats)
-        except Exception as e: self.progress.emit(f"❌ {e}")
+        except Exception as e:
+            logger.error(f"❌ Error en scan: {e}")
+            self.finished.emit({"processed": 0, "skipped": 0, "errors": 1, "start_time": 0})
 
 class ExecutionWorker(QThread):
     log_signal = Signal(str); finished_signal = Signal(int)
@@ -79,31 +81,31 @@ class ExecutionWorker(QThread):
     def run(self):
         self.db_manager = DatabaseManager(self.db_path)
         self.file_ops = FileManager(self.db_path)
-        self.brain = CognitiveGraph(self.db_manager) # Se crea la instancia con el db_manager correcto
-        cnt = 0; conn = self.db_manager.get_connection()
-        for t in self.tasks: # t es un dict con file_id, src, target_folder, new_name, ngrams
-            # Usar la carpeta base seleccionada en la GUI para construir la ruta de destino completa
-            full_target_folder = os.path.join(self.base, t['target_folder'])
-            ok, msg, _ = self.file_ops.safe_move_file(t['file_id'], t['src'], full_target_folder, t['new_name'], is_simulation=self.is_simulation)
-            if ok:
-                log_prefix = "✔ SIMULADO:" if self.is_simulation else "✔ OK:"
-                self.log_signal.emit(f"{log_prefix} {os.path.basename(t['src'])}")
-                cnt += 1
-                
-                if not self.is_simulation:
-                    # --- APRENDIZAJE POR CONFIRMACIÓN (v2.0) ---
-                    # Cualquier acción confirmada por el usuario es un refuerzo positivo.
-                    # Usamos learn_from_correction para dar un impulso fuerte y directo.
-                    logger.info(f"Reforzando aprendizaje para file_id {t['file_id']}. Categoría confirmada: {t['target_folder'].split(os.sep)[0]}")
-                    self.brain.learn_from_correction(t['ngrams'], t['target_folder'].split(os.sep)[0])
-
-                    # Actualizar el estado en la DB
-                    conn.execute("UPDATE knowledge_index SET is_gold_standard=1, inferred_title=?, inferred_category=? WHERE file_id=?", (t['new_name'], t['target_folder'], t['file_id']))
-                    conn.commit()
-            else: 
-                self.log_signal.emit(f"❌ {msg}")
-        conn.close() # La limpieza de carpetas se hace en safe_move_file
-        self.finished_signal.emit(cnt) # No es necesario llamar a prune_empty_folders aquí
+        self.brain = CognitiveGraph(self.db_manager)
+        cnt = 0
+        conn = self.db_manager.get_connection()
+        
+        try:
+            for t in self.tasks:
+                full_target_folder = os.path.join(self.base, t['target_folder'])
+                ok, msg, _ = self.file_ops.safe_move_file(t['file_id'], t['src'], full_target_folder, t['new_name'], is_simulation=self.is_simulation)
+                if ok:
+                    log_prefix = "✔ SIMULADO:" if self.is_simulation else "✔ OK:"
+                    self.log_signal.emit(f"{log_prefix} {os.path.basename(t['src'])}")
+                    cnt += 1
+                    
+                    if not self.is_simulation:
+                        logger.info(f"Reforzando aprendizaje para file_id {t['file_id']}. Categoría confirmada: {t['target_folder'].split(os.sep)[0]}")
+                        self.brain.learn_from_correction(t['ngrams'], t['target_folder'].split(os.sep)[0])
+                        
+                        conn.execute("UPDATE knowledge_index SET is_gold_standard=1, inferred_title=?, inferred_category=? WHERE file_id=?", (t['new_name'], t['target_folder'], t['file_id']))
+                        conn.commit()
+                else: 
+                    self.log_signal.emit(f"❌ {msg}")
+        finally:
+            conn.close()
+        
+        self.finished_signal.emit(cnt)
 
 # --- SETTINGS (FIXED) ---
 class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
@@ -175,7 +177,7 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
         for i, rule in enumerate(rules):
             self.tbl_rules.setItem(i, 0, QTableWidgetItem(str(rule['rule_id'])))
             self.tbl_rules.setItem(i, 1, QTableWidgetItem(rule['category_primary']))
-            self.tbl_rules.setItem(i, 2, QTableWidgetItem(rule['category_secondary']))
+            self.tbl_rules.setItem(i, 2, QTableWidgetItem(rule['category_secondary'] or ""))
             self.tbl_rules.setItem(i, 3, QTableWidgetItem(rule['keyword_trigger']))
         conn.close()
 
@@ -185,10 +187,12 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
 
     def delete_rule(self):
         current_row = self.tbl_rules.currentRow()
-        if current_row < 0: return
+        if current_row < 0:
+            QMessageBox.warning(self, "Aviso", "Selecciona una regla para eliminar.")
+            return
         if QMessageBox.question(self, "Confirmar", "¿Eliminar esta regla?", QMessageBox.Yes|QMessageBox.No) == QMessageBox.Yes:
             rule_id_item = self.tbl_rules.item(current_row, 0)
-            if rule_id_item: # Si tiene ID, borrar de la DB
+            if rule_id_item and rule_id_item.text():
                 conn = self.db.get_connection()
                 conn.execute("DELETE FROM category_rules WHERE rule_id = ?", (int(rule_id_item.text()),))
                 conn.commit()
@@ -205,18 +209,25 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
 
         # Guardar cambios en las reglas
         for i in range(self.tbl_rules.rowCount()):
-            rule_id = self.tbl_rules.item(i, 0)
-            cat1 = self.tbl_rules.item(i, 1).text()
-            cat2 = self.tbl_rules.item(i, 2).text()
-            keyword = self.tbl_rules.item(i, 3).text()
-            if not all([cat1, keyword]): continue # Campos obligatorios
+            rule_id_item = self.tbl_rules.item(i, 0)
+            cat1_item = self.tbl_rules.item(i, 1)
+            cat2_item = self.tbl_rules.item(i, 2)
+            keyword_item = self.tbl_rules.item(i, 3)
+            
+            cat1 = cat1_item.text() if cat1_item else ""
+            cat2 = cat2_item.text() if cat2_item else "General"
+            keyword = keyword_item.text() if keyword_item else ""
+            
+            if not all([cat1, keyword]):
+                continue
 
-            if rule_id: # Actualizar existente
-                conn.execute("UPDATE category_rules SET category_primary=?, category_secondary=?, keyword_trigger=? WHERE rule_id=?", (cat1, cat2, keyword, int(rule_id.text())))
-            else: # Insertar nueva
+            if rule_id_item and rule_id_item.text():
+                conn.execute("UPDATE category_rules SET category_primary=?, category_secondary=?, keyword_trigger=? WHERE rule_id=?", (cat1, cat2, keyword, int(rule_id_item.text())))
+            else:
                 conn.execute("INSERT OR IGNORE INTO category_rules (category_primary, category_secondary, keyword_trigger) VALUES (?,?,?)", (cat1, cat2, keyword))
 
-        conn.commit(); conn.close()
+        conn.commit()
+        conn.close()
         QMessageBox.information(self, "Guardado", "Configuración guardada.")
         self.accept()
 
@@ -231,7 +242,7 @@ class ScanOptionsDialog(QDialog):
         self.layout.addWidget(self.recursive_check)
 
         # Forzar re-análisis
-        self.reanalyze_check = QCheckBox("Forzar re-análisis de todos los archivos"); self.reanalyze_check.setChecked(False)
+        self.reanalyze_check = QCheckBox("Forzar re-análisis de todos los archivos (ignora estado 'pendiente')"); self.reanalyze_check.setChecked(False)
         self.layout.addWidget(self.reanalyze_check)
 
         # Filtros
@@ -265,7 +276,9 @@ class ScanOptionsDialog(QDialog):
     @staticmethod
     def getScanOptions(parent=None):
         dialog = ScanOptionsDialog(parent)
-        return dialog.get_options() if dialog.exec() else None
+        if dialog.exec():
+            return dialog.get_options()
+        return None
 
 # --- APP ---
 class ArchxpApp(QMainWindow):
@@ -392,20 +405,29 @@ class ArchxpApp(QMainWindow):
 
     def log(self, m): self.console.appendPlainText(m)
     
-    def sel(self): 
-        f = QFileDialog.getExistingDirectory(self, "Sel"); 
-        if f: self.target_folder=f; self.btn_ana.setEnabled(True); logger.info(f"Carpeta de trabajo seleccionada: {f}")
+    def sel(self):
+        f = QFileDialog.getExistingDirectory(self, "Seleccionar Carpeta de Trabajo")
+        if f:
+            self.target_folder = f
+            self.btn_ana.setEnabled(True)
+            logger.info(f"Carpeta de trabajo seleccionada: {f}")
     
     def conf(self): 
         # Se pasa 'self' como parent para centrar la ventana
         SettingsDialog(self.db_path, self).exec()
     
-    def scan(self): 
+    def scan(self):
         options = ScanOptionsDialog.getScanOptions(self)
-        if not options: return
+        if not options:
+            return
 
-        self.btn_ana.setEnabled(False); self.btn_run.setVisible(False); self.btn_sim.setVisible(False); self.tree.clear()
-        self.w = ScanWorker(self.target_folder, self.db_path, options); self.w.finished.connect(self.done); self.w.start()
+        self.btn_ana.setEnabled(False)
+        self.btn_run.setVisible(False)
+        self.btn_sim.setVisible(False)
+        self.tree.clear()
+        self.w = ScanWorker(self.target_folder, self.db_path, options)
+        self.w.finished.connect(self.done)
+        self.w.start()
     
     def done(self, s): self.btn_ana.setEnabled(True); self.btn_tgl.setEnabled(True); self.fill()
     
@@ -442,10 +464,14 @@ class ArchxpApp(QMainWindow):
             
             # Usar título inferido del motor si existe
             inferred_title = meta.get('inferred_title_proposal', res['new_name'])
+            
+            # Extraer extensión original del archivo
+            _, file_ext = os.path.splitext(r['file_path'])
 
             grouped_by_cat[cat_key].append({
                 "id": r['id'], "file_name": r['file_name'], "file_path": r['file_path'],
-                "new_name": inferred_title, "conf": conf, "meta": r['smart_metadata']
+                "new_name": inferred_title, "conf": conf, "meta": r['smart_metadata'],
+                "file_ext": file_ext  # NUEVO: Guardar extensión original
             })
             
             try: total_size += os.path.getsize(r['file_path'])
@@ -455,12 +481,12 @@ class ArchxpApp(QMainWindow):
         # Poblar el árbol
         for cat, files in sorted(grouped_by_cat.items()):
             parent = QTreeWidgetItem(self.tree, [f"{cat} ({len(files)} archivos)"])
-            parent.setFlags(parent.flags() | Qt.ItemFlag.ItemIsTristate | Qt.ItemFlag.ItemIsUserCheckable)
+            parent.setFlags(parent.flags() | Qt.ItemIsAutoTristate | Qt.ItemIsUserCheckable)
             parent.setCheckState(3, Qt.Checked)
             
             for f in files:
                 child = QTreeWidgetItem(parent)
-                child.setFlags(child.flags() | Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsUserCheckable)
+                child.setFlags(child.flags() | Qt.ItemIsEditable | Qt.ItemIsUserCheckable)
                 child.setCheckState(3, Qt.Checked)
                 child.setText(0, f['file_name'])
                 child.setText(1, f['new_name'])
@@ -550,7 +576,7 @@ class ArchxpApp(QMainWindow):
             
             if not new_parent_item:
                 new_parent_item = QTreeWidgetItem(self.tree, [f"{new_cat_text} (0 archivos)"])
-                new_parent_item.setFlags(new_parent_item.flags() | Qt.ItemFlag.ItemIsTristate | Qt.ItemFlag.ItemIsUserCheckable)
+                new_parent_item.setFlags(new_parent_item.flags() | Qt.ItemIsAutoTristate | Qt.ItemIsUserCheckable)
                 new_parent_item.setCheckState(3, Qt.Checked)
 
             # Mover los items seleccionados
@@ -566,14 +592,13 @@ class ArchxpApp(QMainWindow):
             
             logger.info(f"{len(selected_items)} archivos movidos a la categoría '{new_cat_text}' en la vista.")
 
-    def tog(self): 
+    def tog(self):
         self.all_selected = not self.all_selected
         root = self.tree.invisibleRootItem()
         for i in range(root.childCount()):
             cat_item = root.child(i)
             new_state = Qt.Checked if self.all_selected else Qt.Unchecked
             cat_item.setCheckState(3, new_state)
-            # Corregido: Aplicar el estado a todos los hijos también
             for j in range(cat_item.childCount()):
                 cat_item.child(j).setCheckState(3, new_state)
     
@@ -589,11 +614,16 @@ class ArchxpApp(QMainWindow):
                     meta = json.loads(data.get('meta', '{}'))
                     ngrams = meta.get('context_learning', {}).get('top_50_ngrams', [])
                     
+                    # Obtener título sin extensión y agregar la extensión original
+                    suggested_title = file_item.text(1)  # Título (puede ser editado)
+                    file_ext = data.get('file_ext', '')  # Extensión original (.docx, .pdf, etc)
+                    final_name = suggested_title + file_ext if file_ext else suggested_title
+                    
                     task = {
                         "file_id": data['id'],
                         "src": data['file_path'],
                         "target_folder": cat_item.text(0).split(' (')[0], # Categoría del padre
-                        "new_name": file_item.text(1), # Título (puede ser editado)
+                        "new_name": final_name,  # Título CON extensión
                         "ngrams": ngrams
                     }
                     tasks.append(task)

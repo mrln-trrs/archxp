@@ -14,25 +14,7 @@ DB_FILENAME = "archxp_core.db"
 
 # Lista base de stopwords (Sin cambios)
 DEFAULT_STOPWORDS = """
-de,la,el,los,las,y,o,en,con,por,para,un,una,se,del,al,lo,como,mas,pero,sus,le,
-ha,me,si,sin,sobre,este,ya,entre,cuando,todo,esta,ser,son,dos,tambien,fue,habia,
-era,muy,años,hasta,desde,mi,porque,qué,solo,han,yo,hay,vez,puede,todos,asi,nos,
-ni,parte,tiene,él,uno,donde,bien,tiempo,mismo,ese,ahora,cada,e,vida,otro,despues,
-te,otros,aunque,esa,eso,hace,otra,gobierno,tan,durante,siempre,dia,tanto,ella,
-tres,sí,dijo,sido,gran,país,según,menos,año,antes,estado,contra,sino,forma,caso,
-nada,hacer,general,estaba,poco,estos,mayor,ante,unos,les,algo,hacia,casa,ellos,
-ayer,hecho,primera,mucho,mientras,además,quien,momento,millones,esto,españa,hombre,
-están,pues,hoy,lugar,madrid,nacional,trabajo,otras,mejor,nuevo,decir,algunos,
-entonces,todas,dias,debe,política,cómo,casi,toda,tal,luego,pasado,primer,medio,
-va,estas,sea,tenía,nunca,poder,aquí,ver,veces,embargo,partido,personas,grupo,
-cuenta,pueden,tienen,misma,nueva,cual,fueron,mujer,frente,josé,tras,cosas,fin,
-ciudad,he,social,manera,tener,sistema,será,historia,muchos,juan,tipo,cuatro,
-dentro,nuestro,punto,dice,ello,cualquier,noche,aún,agua,parece,haber,situación,
-fuera,bajo,grandes,todavía,hombres,usted,estados,hizo,nadie,paises,horas,posible,
-tarde,ley,importante,guerra,desarrollo,proceso,realidad,sentido,lado,mí,tu,cambio,
-allí,mano,eran,estar,san,número,sociedad,unas,centro,padre,gente,final,relación,
-cuerpo,obra,incluso,través,último,madre,mis,modo,problemas,cinco,carlos,hijos,
-ojos,muerte,nombre,algunas,público,mujeres,siglo,meses,aquel,varios,tener,nivel
+
 """.replace('\n', '').strip()
 
 class DatabaseManager:

@@ -41,55 +41,95 @@ class AdaptiveEngine:
         if all(len(w) < 4 for w in words_tuple): return False
         return True
 
-    def _extract_diverse_ngrams(self, words, n_sizes=[3,4,5], top_n=50):
+    def _extract_diverse_ngrams(self, words, n_sizes=[3,4,5], top_n=50, min_pentagrams=50):
         """
-        Algoritmo de Selección Diversa.
+        Algoritmo de Selección Diversa (v2.2 - Garantía de Pentagramas).
         Evita que 'diseño de sistema' y 'de sistema software' aparezcan juntos.
-        Ahora con tamaños de N-grama y cantidad de resultados configurables.
-        """
-        candidates = []
+        Ahora garantiza mínimo 50 pentagramas (5-gramas) para documentos suficientemente grandes.
         
-        # 1. Generación Masiva (configurable, ej: [5] o [3])
+        Args:
+            words: Lista de palabras limpias
+            n_sizes: Tamaños de n-gramas a considerar [3, 4, 5]
+            top_n: Cantidad máxima total de n-gramas a retornar
+            min_pentagrams: Mínimo de pentagramas a garantizar (por defecto 50)
+        """
+        candidates_by_size = {3: [], 4: [], 5: []}
+        
+        # 1. Generación Masiva (Separada por tamaño)
         for n in n_sizes:
             if len(words) < n: continue
             for i in range(len(words) - n + 1):
                 ngram = tuple(words[i:i+n])
                 if self._is_valid_ngram(ngram):
-                    candidates.append(ngram)
+                    candidates_by_size[n].append(ngram)
         
-        # 2. Conteo de Frecuencia
-        counts = Counter(candidates)
+        # 2. Conteo de Frecuencia (por tamaño)
+        counts_by_size = {}
+        for size, candidates in candidates_by_size.items():
+            if candidates:
+                counts_by_size[size] = Counter(candidates)
         
-        # 3. Ranking Inicial
-        # Ordenamos por: Frecuencia (desc) y Longitud (desc) -> Preferimos frases largas y comunes
-        ranked = sorted(counts.items(), key=lambda x: (x[1], len(x[0])), reverse=True)
+        # 3. Ranking Inicial (por tamaño)
+        ranked_by_size = {}
+        for size, counts in counts_by_size.items():
+            ranked = sorted(counts.items(), key=lambda x: (x[1], len(x[0])), reverse=True)
+            ranked_by_size[size] = ranked
         
-        # 4. Filtrado por Superposición (Diversity Filter)
+        # 4. Estrategia de selección: Garantizar mínimo de pentagramas
         final_selection = []
-        selected_sets = [] # Guardamos sets de palabras para comparar
+        selected_sets = []
         
-        for ngram_tuple, freq in ranked:
-            if len(final_selection) >= top_n: break
-            
-            current_set = set(ngram_tuple)
-            is_redundant = False
-            
-            # Comprobar contra los ya seleccionados
-            for existing_set in selected_sets:
-                # Coeficiente de Jaccard (Intersección sobre Unión)
-                intersection = len(current_set.intersection(existing_set))
-                union = len(current_set.union(existing_set))
-                overlap = intersection / union if union > 0 else 0
-                
-                # Si comparten más del 30% de palabras, es redundante
-                if overlap > 0.3:
-                    is_redundant = True
+        # Primero: Recopilar pentagramas (5-gramas) hasta llegar a min_pentagrams
+        if 5 in ranked_by_size:
+            pentagrams_collected = 0
+            for ngram_tuple, freq in ranked_by_size[5]:
+                if pentagrams_collected >= min_pentagrams:
                     break
-            
-            if not is_redundant:
-                final_selection.append(" ".join(ngram_tuple))
-                selected_sets.append(current_set)
                 
+                current_set = set(ngram_tuple)
+                is_redundant = False
+                
+                for existing_set in selected_sets:
+                    intersection = len(current_set.intersection(existing_set))
+                    union = len(current_set.union(existing_set))
+                    overlap = intersection / union if union > 0 else 0
+                    
+                    if overlap > 0.3:
+                        is_redundant = True
+                        break
+                
+                if not is_redundant:
+                    final_selection.append(" ".join(ngram_tuple))
+                    selected_sets.append(current_set)
+                    pentagrams_collected += 1
+        
+        # Segundo: Completar con tetragramas y trigramas si es necesario
+        for size in [4, 3]:
+            if len(final_selection) >= top_n:
+                break
+            if size not in ranked_by_size:
+                continue
+            
+            for ngram_tuple, freq in ranked_by_size[size]:
+                if len(final_selection) >= top_n:
+                    break
+                
+                current_set = set(ngram_tuple)
+                is_redundant = False
+                
+                for existing_set in selected_sets:
+                    intersection = len(current_set.intersection(existing_set))
+                    union = len(current_set.union(existing_set))
+                    overlap = intersection / union if union > 0 else 0
+                    
+                    if overlap > 0.3:
+                        is_redundant = True
+                        break
+                
+                if not is_redundant:
+                    final_selection.append(" ".join(ngram_tuple))
+                    selected_sets.append(current_set)
+        
         return final_selection
 
     def _compute_minhash(self, text_list):
@@ -129,21 +169,34 @@ class AdaptiveEngine:
         clean = self._clean_text(raw_text)
         words = clean.split()
         
-        # Estrategia de granularidad
-        # REGLA: Documentos cortos (<200 palabras) usan trigramas, el resto pentagramas como base.
+        # Estrategia de granularidad mejorada
+        # REGLA: Documentos cortos (<200 palabras) usan trigramas, el resto pentagramas garantizados.
         if len(words) < 200:
             k = 3
             n_sizes = [3]
-            top_n_count = 50 # Rango 25-50, tomamos el máximo
+            top_n_count = 50
+            min_pentagrams = 0  # No es posible garantizar pentagramas en documentos muy cortos
             profile = "SNIPPET"
+        elif len(words) < 2000:
+            k = 5
+            n_sizes = [5, 4, 3]
+            top_n_count = 150
+            min_pentagrams = 50  # Garantizar mínimo 50 pentagramas
+            profile = "DOCUMENT"
         else:
             k = 5
-            n_sizes = [5, 4, 3] # Prioridad a pentagramas, pero permite más cortos si son diversos
-            top_n_count = 150 # Rango 50-150, tomamos el máximo para más riqueza
-            profile = "DOCUMENT"
+            n_sizes = [5, 4, 3]
+            top_n_count = 200  # Documentos grandes pueden tener más variedad
+            min_pentagrams = 50
+            profile = "EXTENDED_DOCUMENT"
         
-        # 1. Extracción Diversa (El cambio clave)
-        top_ngrams = self._extract_diverse_ngrams(words, n_sizes=n_sizes, top_n=top_n_count)
+        # 1. Extracción Diversa con Garantía de Pentagramas
+        top_ngrams = self._extract_diverse_ngrams(
+            words, 
+            n_sizes=n_sizes, 
+            top_n=top_n_count,
+            min_pentagrams=min_pentagrams
+        )
         
         # 2. MinHash basado en los n-gramas de alta calidad
         signature = self._compute_minhash(top_ngrams)
@@ -151,7 +204,7 @@ class AdaptiveEngine:
         # 3. Datos Ricos
         rich = self.extract_rich_metadata(raw_text)
         
-        # 4. Candidatos Estructurales para Título (NUEVO)
+        # 4. Candidatos Estructurales para Título
         structural_cands = self._extract_structural_candidates(raw_text)
 
         # 4. Header Visual

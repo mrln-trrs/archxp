@@ -38,7 +38,7 @@ class IngestionManager:
         self.engine = AdaptiveEngine(custom_stopwords_list=stopwords_list)
         self.factory = ReaderFactory()
         self.brain = CognitiveGraph(self.db_manager)
-        self.titler = TitleGenerator(ai_mode=ai_mode)
+        self.titler = TitleGenerator(db_manager=self.db_manager, ai_mode=ai_mode)
         
         self.stats = {"processed": 0, "skipped": 0, "errors": 0, "start_time": 0}
 
@@ -116,23 +116,21 @@ class IngestionManager:
                         row = cur.fetchone()
                         
                         if row:
-                            if not options.get('reanalyze_all', False):
-                                # El archivo ya existe. Verificamos si ya fue procesado y verificado.
-                                cur.execute("SELECT is_gold_standard FROM knowledge_index WHERE file_id = ?", (row['id'],))
-                                k_row = cur.fetchone()
-                                
-                                # Si ya es 'gold standard', lo omitimos de verdad.
-                                if k_row and k_row['is_gold_standard'] == 1:
-                                    logger.debug(f"Archivo verificado (hash: {f_hash[:10]}...). Omitiendo.")
-                                    self.stats["skipped"] += 1
-                                    continue
-
-                            # Si se fuerza el re-análisis o no es gold, actualizamos su ruta y lo dejamos pasar.
-                            conn.execute("UPDATE library_files SET file_path=?, last_seen=CURRENT_TIMESTAMP WHERE id=?", (filepath, row['id']))
-                            conn.commit()
-                            logger.debug(f"Archivo pendiente encontrado (hash: {f_hash[:10]}...). Recargando en GUI.")
-                            self.stats["processed"] += 1 # Contarlo como procesado para la UI
-                            continue # Lo dejamos pasar para que se muestre en la tabla
+                            # Si se fuerza el re-análisis, eliminamos el registro para procesarlo de nuevo.
+                            if options.get('reanalyze_all', False):
+                                logger.info(f"Forzando re-análisis de '{file}'. Eliminando registro antiguo.")
+                                conn.execute("DELETE FROM knowledge_index WHERE file_id = ?", (row['id'],))
+                                conn.execute("DELETE FROM library_files WHERE id = ?", (row['id'],))
+                                conn.commit()
+                                # El código continuará y lo procesará como un archivo nuevo.
+                            else:
+                                # Comportamiento normal: si ya existe, lo omitimos.
+                                # Actualizamos su ruta y lo dejamos pasar para que se muestre si está pendiente.
+                                conn.execute("UPDATE library_files SET file_path=?, last_seen=CURRENT_TIMESTAMP WHERE id=?", (filepath, row['id']))
+                                conn.commit()
+                                logger.debug(f"Archivo ya existente (hash: {f_hash[:10]}...). Omitiendo análisis, actualizando ruta.")
+                                self.stats["skipped"] += 1
+                                continue
 
                         # --- PASO 2: LECTURA (IO) ---
                         reader = self.factory.get_reader(filepath)
@@ -157,11 +155,20 @@ class IngestionManager:
                         
                         # --- PASO 4: TITULACIÓN (Cognitivo 1) ---
                         # Generamos el título ANTES de guardar
-                        logger.debug("Generando título con TitleGenerator...")
-                        inferred_title = self.titler.generate_title(top_ngrams, structural_cands)
+                        logger.debug("Generando título con TitleGenerator v3.0 (Smart Extraction)...")
+                        inferred_title, title_confidence, title_origin = self.titler.generate_title(
+                            raw_text=payload.raw_text,  # Contenido completo para búsqueda de títulos reales
+                            ngrams=top_ngrams,
+                            structural_candidates=structural_cands,
+                            filename=file
+                        )
+                        
+                        logger.info(f"[Titler] Título generado: '{inferred_title}' (confianza: {title_confidence}, origen: {title_origin})")
                         
                         # Inyectamos el título inferido en el metadata para la GUI
                         smart_meta['inferred_title_proposal'] = inferred_title
+                        smart_meta['title_confidence'] = title_confidence
+                        smart_meta['title_origin'] = title_origin
 
                         # --- PASO 5: PERSISTENCIA (DB) ---
                         logger.debug(f"Insertando en DB. file_id (futuro): {cur.lastrowid+1}, título: '{inferred_title}'")

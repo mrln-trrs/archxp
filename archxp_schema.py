@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-MÓDULO DE PERSISTENCIA - ARCHXP.AI (RC v1.6 - CONFIGURABLE MEMORY)
-------------------------------------------------------------------
-Mejoras:
-- Inclusión del diccionario de Stopwords en la base de datos para personalización.
+MÓDULO DE PERSISTENCIA - ARCHXP.AI (v2.0 - EVOLUTIONARY MEMORY)
+---------------------------------------------------------------
+Novedades:
+- Tabla 'global_concept_graph': Memoria asociativa transversal.
+- Tabla 'category_rules': Reglas dinámicas (adiós al hardcoding).
 """
 
 import sqlite3
@@ -11,7 +12,7 @@ import os
 
 DB_FILENAME = "archxp_core.db"
 
-# Lista base inicial (Conectores generales)
+# Lista base de stopwords (Sin cambios)
 DEFAULT_STOPWORDS = """
 de,la,el,los,las,y,o,en,con,por,para,un,una,se,del,al,lo,como,mas,pero,sus,le,
 ha,me,si,sin,sobre,este,ya,entre,cuando,todo,esta,ser,son,dos,tambien,fue,habia,
@@ -54,6 +55,7 @@ class DatabaseManager:
         cursor = conn.cursor()
         
         try:
+            # --- TABLAS BASE (v1.0) ---
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS library_files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,8 +67,7 @@ class DatabaseManager:
                 modified_at DATETIME,
                 last_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
                 status TEXT DEFAULT 'PENDING'
-            );
-            """)
+            );""")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_filepath ON library_files(file_path);")
 
             cursor.execute("""
@@ -81,23 +82,22 @@ class DatabaseManager:
                 inferred_title TEXT,
                 is_gold_standard BOOLEAN DEFAULT 0,
                 FOREIGN KEY(file_id) REFERENCES library_files(id) ON DELETE CASCADE
-            );
-            """)
+            );""")
 
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT,
                 description TEXT
-            );
-            """)
+            );""")
             
-            # Defaults incluyendo la lista gigante de stopwords
+            # Defaults v1.6
             defaults = [
                 ('ignore_list', 'System32,node_modules,.git,$RECYCLE.BIN', 'Carpetas a ignorar'),
                 ('pruning_enabled', '1', 'Borrar carpetas vacías'),
                 ('stopwords_list', DEFAULT_STOPWORDS, 'Diccionario de exclusión semántica'),
-                ('theme_mode', 'auto', 'Preferencia visual')
+                ('theme_mode', 'auto', 'Preferencia visual'),
+                ('ai_mode', 'heuristic', 'heuristic|neural') # Nuevo flag para el Titler
             ]
             for d in defaults:
                 cursor.execute("INSERT OR IGNORE INTO app_settings (key, value, description) VALUES (?, ?, ?)", d)
@@ -110,11 +110,56 @@ class DatabaseManager:
                 new_path TEXT,
                 operation_type TEXT,
                 timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-            """)
+            );""")
+
+            # --- NUEVAS TABLAS (v2.0) ---
+
+            # 1. Grafo de Conceptos Global (Cerebro)
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS global_concept_graph (
+                concept_token TEXT PRIMARY KEY,
+                frequency_global INTEGER DEFAULT 1,
+                associated_category TEXT,
+                weight_score REAL DEFAULT 0.5,
+                last_seen_file_id INTEGER,
+                first_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                last_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );""")
+            
+            # 2. Reglas Dinámicas de Categorización (Reemplaza hardcoding)
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS category_rules (
+                rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category_primary TEXT NOT NULL,
+                category_secondary TEXT DEFAULT 'General',
+                keyword_trigger TEXT UNIQUE NOT NULL,
+                weight INTEGER DEFAULT 1
+            );""")
+            
+            # Popular reglas iniciales si está vacía
+            cursor.execute("SELECT count(*) as cnt FROM category_rules")
+            if cursor.fetchone()['cnt'] == 0:
+                initial_rules = [
+                    # Académico
+                    ('Académico', 'Tesis', 'tesis'), ('Académico', 'Tesis', 'informe final'),
+                    ('Académico', 'Investigación', 'investigación'), ('Académico', 'General', 'universidad'),
+                    # Administrativo
+                    ('Administrativo', 'Facturación', 'factura'), ('Administrativo', 'Facturación', 'boleta'),
+                    ('Administrativo', 'Legal', 'contrato'), ('Administrativo', 'Finanzas', 'presupuesto'),
+                    ('Administrativo', 'Fiscal', 'ruc'),
+                    # Personal
+                    ('Personal', 'Laboral', 'cv'), ('Personal', 'Laboral', 'currículum'),
+                    ('Personal', 'Recuerdos', 'foto'),
+                    # Técnico
+                    ('Técnico', 'Manuales', 'manual'), ('Técnico', 'Guías', 'guía'),
+                    ('Técnico', 'Código', 'python'), ('Técnico', 'Código', 'sql'),
+                    ('Técnico', 'Arquitectura', 'arquitectura')
+                ]
+                cursor.executemany("INSERT INTO category_rules (category_primary, category_secondary, keyword_trigger) VALUES (?,?,?)", initial_rules)
+                print("[DB] Reglas base v2.0 inyectadas.")
 
             conn.commit()
-            print(f"[DB] Esquema v1.6 verificado.")
+            print(f"[DB] Esquema v2.0 (Cerebro Global) verificado.")
             
         except sqlite3.Error as e:
             print(f"[DB] Error crítico: {e}")

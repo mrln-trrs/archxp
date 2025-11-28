@@ -81,6 +81,7 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
         self.db = DatabaseManager(db_path)
         self.logic = FolderLogic(self.db)
         self.settings = self.logic.get_settings()
+        self.rules_model = None # Para la tabla de reglas
         self.init_ui(); self.setStyleSheet(STYLESHEET)
 
     def init_ui(self):
@@ -101,9 +102,56 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
         self.txt_stop.setPlainText(self.settings.get('stopwords_list', ''))
         l2.addWidget(self.txt_stop)
         tabs.addTab(tab2, "Memoria Semántica")
+
+        # --- NUEVA PESTAÑA DE REGLAS ---
+        tab3 = QWidget(); l3 = QVBoxLayout(tab3)
+        l3.addWidget(QLabel("Reglas de Categorización Dinámica:"))
+        self.tbl_rules = QTableWidget()
+        self.tbl_rules.setColumnCount(4)
+        self.tbl_rules.setHorizontalHeaderLabels(["ID", "Categoría Primaria", "Categoría Secundaria", "Palabra Clave"])
+        self.tbl_rules.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_rules.hideColumn(0)
+        l3.addWidget(self.tbl_rules)
+
+        rule_btns = QHBoxLayout()
+        btn_add_rule = QPushButton("Añadir Regla")
+        btn_del_rule = QPushButton("Eliminar Seleccionada")
+        btn_add_rule.clicked.connect(self.add_rule)
+        btn_del_rule.clicked.connect(self.delete_rule)
+        rule_btns.addWidget(btn_add_rule); rule_btns.addWidget(btn_del_rule)
+        l3.addLayout(rule_btns)
+        tabs.addTab(tab3, "Reglas de Categorización")
+        self.load_rules_to_table()
         
         lay.addWidget(tabs)
         btn = QPushButton("Guardar Cambios"); btn.clicked.connect(self.save); lay.addWidget(btn)
+
+    def load_rules_to_table(self):
+        conn = self.db.get_connection()
+        rules = conn.execute("SELECT rule_id, category_primary, category_secondary, keyword_trigger FROM category_rules ORDER BY category_primary").fetchall()
+        self.tbl_rules.setRowCount(len(rules))
+        for i, rule in enumerate(rules):
+            self.tbl_rules.setItem(i, 0, QTableWidgetItem(str(rule['rule_id'])))
+            self.tbl_rules.setItem(i, 1, QTableWidgetItem(rule['category_primary']))
+            self.tbl_rules.setItem(i, 2, QTableWidgetItem(rule['category_secondary']))
+            self.tbl_rules.setItem(i, 3, QTableWidgetItem(rule['keyword_trigger']))
+        conn.close()
+
+    def add_rule(self):
+        row_count = self.tbl_rules.rowCount()
+        self.tbl_rules.insertRow(row_count)
+
+    def delete_rule(self):
+        current_row = self.tbl_rules.currentRow()
+        if current_row < 0: return
+        if QMessageBox.question(self, "Confirmar", "¿Eliminar esta regla?", QMessageBox.Yes|QMessageBox.No) == QMessageBox.Yes:
+            rule_id_item = self.tbl_rules.item(current_row, 0)
+            if rule_id_item: # Si tiene ID, borrar de la DB
+                conn = self.db.get_connection()
+                conn.execute("DELETE FROM category_rules WHERE rule_id = ?", (int(rule_id_item.text()),))
+                conn.commit()
+                conn.close()
+            self.tbl_rules.removeRow(current_row)
 
     def save(self):
         conn = self.db.get_connection()
@@ -111,6 +159,20 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
         conn.execute("UPDATE app_settings SET value=? WHERE key='pruning_enabled'", ('1' if self.chk_prune.isChecked() else '0',))
         clean_stops = ",".join([s.strip() for s in self.txt_stop.toPlainText().replace('\n', ',').split(',') if s.strip()])
         conn.execute("UPDATE app_settings SET value=? WHERE key='stopwords_list'", (clean_stops,))
+
+        # Guardar cambios en las reglas
+        for i in range(self.tbl_rules.rowCount()):
+            rule_id = self.tbl_rules.item(i, 0)
+            cat1 = self.tbl_rules.item(i, 1).text()
+            cat2 = self.tbl_rules.item(i, 2).text()
+            keyword = self.tbl_rules.item(i, 3).text()
+            if not all([cat1, keyword]): continue # Campos obligatorios
+
+            if rule_id: # Actualizar existente
+                conn.execute("UPDATE category_rules SET category_primary=?, category_secondary=?, keyword_trigger=? WHERE rule_id=?", (cat1, cat2, keyword, int(rule_id.text())))
+            else: # Insertar nueva
+                conn.execute("INSERT OR IGNORE INTO category_rules (category_primary, category_secondary, keyword_trigger) VALUES (?,?,?)", (cat1, cat2, keyword))
+
         conn.commit(); conn.close()
         QMessageBox.information(self, "Guardado", "Configuración guardada.")
         self.accept()

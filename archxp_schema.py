@@ -50,6 +50,17 @@ class DatabaseManager:
         conn.row_factory = sqlite3.Row
         return conn
 
+    def get_all_settings(self):
+        """Recupera toda la configuración como un diccionario."""
+        conn = self.get_connection()
+        settings = {}
+        try:
+            rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+            for row in rows: settings[row['key']] = row['value']
+        finally:
+            conn.close()
+        return settings
+
     def initialize_schema(self):
         conn = self.get_connection()
         cursor = conn.cursor()
@@ -97,7 +108,8 @@ class DatabaseManager:
                 ('pruning_enabled', '1', 'Borrar carpetas vacías'),
                 ('stopwords_list', DEFAULT_STOPWORDS, 'Diccionario de exclusión semántica'),
                 ('theme_mode', 'auto', 'Preferencia visual'),
-                ('ai_mode', 'heuristic', 'heuristic|neural') # Nuevo flag para el Titler
+                ('ai_mode', 'heuristic', 'heuristic|neural'),
+                ('collision_policy', 'rename', 'rename|overwrite|skip') # Política de colisión
             ]
             for d in defaults:
                 cursor.execute("INSERT OR IGNORE INTO app_settings (key, value, description) VALUES (?, ?, ?)", d)

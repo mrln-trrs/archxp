@@ -10,7 +10,7 @@ Novedades:
 
 import os
 import hashlib
-import json
+import json, datetime
 import time
 import logging
 from archxp_schema import DatabaseManager
@@ -68,25 +68,42 @@ class IngestionManager:
             logger.error(f"No se pudo calcular el hash para {filepath}: {e}")
             return None
 
-    def scan_directory(self, root_folder):
+    def scan_directory(self, root_folder, options):
         self.stats = {"processed": 0, "skipped": 0, "errors": 0, "start_time": time.time()}
         conn = self.db_manager.get_connection()
         
-        # Obtener lista negra actualizada
-        settings = self._load_settings()
-        ignore_list = settings.get('ignore_list', '').lower().split(',')
+        ignore_list = self.engine.stopwords # Reutilizar la lista de stopwords si es la misma, o cargarla una vez.
+
+        walk_target = os.walk(root_folder) if options.get('recursive', True) else [next(os.walk(root_folder))] if os.path.isdir(root_folder) else (None, None, [])
 
         try:
-            for root, dirs, files in os.walk(root_folder):
+            for root, dirs, files in (walk_target or []):
                 # Filtrar carpetas ignoradas (In-place modification)
                 dirs[:] = [d for d in dirs if d.lower() not in ignore_list and not d.startswith('.')]
-                if dirs:
-                    logger.debug(f"Escaneando subdirectorios: {dirs}")
                 
                 for file in files:
                     if file.startswith('~'): continue # Ignorar temporales de Word
                     filepath = os.path.join(root, file)
                     logger.debug(f"Procesando archivo: {filepath}")
+
+                    # --- APLICAR FILTROS DE ESCANEO ---
+                    try:
+                        # Filtro de extensión
+                        _, ext = os.path.splitext(file)
+                        if options.get('ext_include') and not any(file.endswith(e.replace('*','')) for e in options['ext_include']): continue
+                        if options.get('ext_exclude') and any(file.endswith(e.replace('*','')) for e in options['ext_exclude']): continue
+
+                        # Filtro de tamaño y fecha
+                        stat = os.stat(filepath)
+                        if options.get('min_size_kb', 0) > 0 and stat.st_size < options['min_size_kb'] * 1024: continue
+                        if options.get('max_size_mb', 0) > 0 and stat.st_size > options['max_size_mb'] * 1024 * 1024: continue
+                        
+                        mod_time = datetime.datetime.fromtimestamp(stat.st_mtime).date()
+                        if options.get('mod_after') and mod_time < options['mod_after']: continue
+
+                    except Exception as filter_e:
+                        logger.warning(f"Error aplicando filtro a {file}: {filter_e}")
+                        continue
                     
                     try:
                         # --- PASO 1: HASHING (Identidad) ---
@@ -99,16 +116,18 @@ class IngestionManager:
                         row = cur.fetchone()
                         
                         if row:
-                            # El archivo ya existe. Verificamos si ya fue procesado y verificado.
-                            cur.execute("SELECT is_gold_standard FROM knowledge_index WHERE file_id = ?", (row['id'],))
-                            k_row = cur.fetchone()
-                            
-                            # Si ya es 'gold standard', lo omitimos de verdad.
-                            if k_row and k_row['is_gold_standard'] == 1:
-                                logger.debug(f"Archivo verificado (hash: {f_hash[:10]}...). Omitiendo.")
-                                self.stats["skipped"] += 1
-                                continue
-                            # Si no, solo actualizamos su ruta y lo dejamos pasar para que aparezca en la GUI.
+                            if not options.get('reanalyze_all', False):
+                                # El archivo ya existe. Verificamos si ya fue procesado y verificado.
+                                cur.execute("SELECT is_gold_standard FROM knowledge_index WHERE file_id = ?", (row['id'],))
+                                k_row = cur.fetchone()
+                                
+                                # Si ya es 'gold standard', lo omitimos de verdad.
+                                if k_row and k_row['is_gold_standard'] == 1:
+                                    logger.debug(f"Archivo verificado (hash: {f_hash[:10]}...). Omitiendo.")
+                                    self.stats["skipped"] += 1
+                                    continue
+
+                            # Si se fuerza el re-análisis o no es gold, actualizamos su ruta y lo dejamos pasar.
                             conn.execute("UPDATE library_files SET file_path=?, last_seen=CURRENT_TIMESTAMP WHERE id=?", (filepath, row['id']))
                             conn.commit()
                             logger.debug(f"Archivo pendiente encontrado (hash: {f_hash[:10]}...). Recargando en GUI.")

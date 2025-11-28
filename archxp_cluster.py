@@ -47,6 +47,11 @@ class DocumentClusterer:
             except (json.JSONDecodeError, TypeError):
                 doc['minhash_set'] = set()
 
+        # Lista para documentos que no forman clústeres (singletons)
+        singletons = []
+        # Set para llevar la cuenta de los IDs ya procesados en clústeres
+        clustered_doc_ids = set()
+
         clusters = []
         processed_ids = set()
 
@@ -68,15 +73,30 @@ class DocumentClusterer:
                     current_cluster.append(doc2)
                     processed_ids.add(doc2['id'])
             
-            clusters.append(current_cluster)
+            if len(current_cluster) > 1:
+                clusters.append(current_cluster)
+                for doc in current_cluster:
+                    clustered_doc_ids.add(doc['id'])
+
+        # Identificar los singletons (documentos que no entraron en ningún clúster)
+        all_doc_ids = {doc['id'] for doc in docs_list}
+        singleton_ids = all_doc_ids - clustered_doc_ids
+        singletons = [doc for doc in docs_list if doc['id'] in singleton_ids]
 
         # Generar sugerencias basadas en el prototipo de cada clúster
         final_suggestions = {}
-        logger.info(f"Se encontraron {len(clusters)} clústeres de documentos.")
+        logger.info(f"Se encontraron {len(clusters)} clústeres y {len(singletons)} documentos únicos.")
+
         for cluster in clusters:
-            prototype = cluster[0] # El primer documento del clúster es el maestro
+            # El primer documento del clúster actúa como "prototipo" o maestro.
+            # Su sugerencia se aplicará a todos los miembros del clúster.
+            prototype = cluster[0] 
             prototype_suggestion = self.logic.suggest_organization(prototype['file_name'], prototype['smart_metadata'])
             for doc in cluster:
                 final_suggestions[doc['id']] = prototype_suggestion
         
+        # Generar sugerencias para los documentos únicos
+        for doc in singletons:
+            final_suggestions[doc['id']] = self.logic.suggest_organization(doc['file_name'], doc['smart_metadata'])
+
         return final_suggestions

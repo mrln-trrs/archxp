@@ -1,21 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-INTERFAZ GRÁFICA MAESTRA - ARCHXP.AI (v1.8 - DIAGNOSTICS)
+INTERFAZ GRÁFICA MAESTRA - ARCHXP.AI (v1.9 - ADVANCED OPS)
 --------------------------------------------------
 Correcciones:
-- Ventana de Configuración modal (QDialog) para asegurar funcionamiento.
-- Integración con Motor Diverso.
-- Consola de diagnóstico en tiempo real.
+- Opciones de escaneo avanzadas (filtros, profundidad).
+- Modo simulación (Dry Run) y gestión de colisiones.
+- Menú contextual con edición en lote e ignorar.
 """
 
 import sys, os, json, winreg, logging
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFileDialog, QTableWidget, QTableWidgetItem, QProgressBar, QTextEdit, QHeaderView, QFrame, QCheckBox, QSplitter, QLineEdit, QMessageBox, QGroupBox, QFormLayout, QTabWidget, QPlainTextEdit, QDialog)
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QIcon, QFont, QColor
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFileDialog, QTreeWidget, QTreeWidgetItem, QProgressBar, QTextEdit, QHeaderView, QFrame, QCheckBox, QSplitter, QLineEdit, QMessageBox, QGroupBox, QFormLayout, QTabWidget, QPlainTextEdit, QDialog, QSpinBox, QDateEdit, QMenu, QDialogButtonBox, QTableWidget, QTableWidgetItem)
+from PySide6.QtCore import Qt, QThread, Signal, QDate
+from PySide6.QtGui import QIcon, QFont, QColor, QAction
 
 from archxp_ingestor import IngestionManager
 from archxp_fileops import FileManager
-from archxp_schema import DatabaseManager
+from archxp_schema import DatabaseManager, DEFAULT_STOPWORDS
+from datetime import datetime # Necesario para filtros de fecha
 from archxp_brain import CognitiveGraph # Importar el cerebro
 from archxp_logic import FolderLogic
 from archxp_logger import setup_logging, QtLogHandler
@@ -37,65 +38,72 @@ THEME_LIGHT = { "bg_main": "#f3f3f3", "bg_panel": "#ffffff", "text_main": "#3333
 CURRENT_THEME = THEME_DARK if is_windows_dark_mode() else THEME_LIGHT
 
 STYLESHEET = f"""
-QMainWindow {{ background-color: {CURRENT_THEME['bg_main']}; color: {CURRENT_THEME['text_main']}; }}
-QWidget {{ font-family: 'Segoe UI', sans-serif; font-size: 10pt; color: {CURRENT_THEME['text_main']}; }}
+QMainWindow, QDialog {{ background-color: {CURRENT_THEME['bg_main']}; color: {CURRENT_THEME['text_main']}; }}
+QWidget {{ font-family: 'Segoe UI', sans-serif; font-size: 9pt; color: {CURRENT_THEME['text_main']}; }}
 QFrame#InspectorPanel {{ background-color: {CURRENT_THEME['bg_panel']}; border-left: 1px solid {CURRENT_THEME['border']}; }}
-QTableWidget {{ background-color: {CURRENT_THEME['bg_main']}; gridline-color: {CURRENT_THEME['border']}; border: none; alternate-background-color: {CURRENT_THEME['table_alt']}; }}
+QTreeWidget, QTableWidget {{ background-color: {CURRENT_THEME['bg_main']}; gridline-color: {CURRENT_THEME['border']}; border: none; alternate-background-color: {CURRENT_THEME['table_alt']}; }}
 QHeaderView::section {{ background-color: {CURRENT_THEME['bg_panel']}; padding: 6px; border: none; border-bottom: 2px solid {CURRENT_THEME['accent']}; font-weight: bold; }}
-QTextEdit, QLineEdit, QPlainTextEdit {{ background-color: {CURRENT_THEME['bg_main']}; border: 1px solid {CURRENT_THEME['border']}; color: {CURRENT_THEME['text_main']}; font-family: Consolas; }}
+QTextEdit, QLineEdit, QPlainTextEdit, QSpinBox, QDateEdit {{ background-color: {CURRENT_THEME['bg_main']}; border: 1px solid {CURRENT_THEME['border']}; color: {CURRENT_THEME['text_main']}; padding: 4px; }}
 QPushButton {{ background-color: {CURRENT_THEME['accent']}; border: none; padding: 8px 16px; border-radius: 4px; color: white; font-weight: 600; }}
 QPushButton:hover {{ background-color: {CURRENT_THEME['accent_hover']}; }}
+QPushButton#SimulateButton {{ background-color: #f0ad4e; }} QPushButton#SimulateButton:hover {{ background-color: #eea236; }}
 QGroupBox {{ border: 1px solid {CURRENT_THEME['border']}; margin-top: 10px; font-weight: bold; color: {CURRENT_THEME['accent']}; }}
 QTabWidget::pane {{ border: 1px solid {CURRENT_THEME['border']}; }}
 QTabBar::tab {{ background: {CURRENT_THEME['bg_panel']}; color: {CURRENT_THEME['text_main']}; padding: 8px 12px; }}
 QTabBar::tab:selected {{ background: {CURRENT_THEME['accent']}; color: white; }}
+QSlider::groove:horizontal {{ border: 1px solid {CURRENT_THEME['border']}; background: {CURRENT_THEME['bg_main']}; height: 8px; border-radius: 4px; }}
+QSlider::handle:horizontal {{ background: {CURRENT_THEME['accent']}; border: 1px solid {CURRENT_THEME['accent']}; width: 18px; margin: -5px 0; border-radius: 9px; }}
 """
 
 class ScanWorker(QThread):
     finished = Signal(dict)
-    def __init__(self, f, db): super().__init__(); self.f=f; self.db=db
+    def __init__(self, folder, db_path, scan_options):
+        super().__init__(); self.folder=folder; self.db_path=db_path; self.scan_options = scan_options
     def run(self):
         try:
-            ingestor = IngestionManager(self.db)
-            logger.info(f"🚀 Iniciando Scan Inteligente en: {self.f}")
-            ingestor.scan_directory(self.f)
+            ingestor = IngestionManager(self.db_path)
+            logger.info(f"🚀 Iniciando Scan Inteligente en: {self.folder} con opciones: {self.scan_options}")
+            ingestor.scan_directory(self.folder, self.scan_options)
             self.finished.emit(ingestor.stats)
         except Exception as e: self.progress.emit(f"❌ {e}")
 
 class ExecutionWorker(QThread):
     log_signal = Signal(str); finished_signal = Signal(int)
-    def __init__(self, tasks, base, db): 
-        super().__init__()
-        self.tasks=tasks
-        self.base=base
-        self.db_path=db
+    def __init__(self, tasks, base, db, is_simulation=False): 
+        super().__init__(); self.tasks=tasks; self.base=base; self.db_path=db; self.is_simulation = is_simulation
         # Instancias propias para el hilo
-        self.file_ops = None
-        self.db_manager = None
-        self.brain = CognitiveGraph(self.db_manager)
+        self.file_ops = None # Se inicializarán en run()
+        self.db_manager = None # Se inicializarán en run()
+        self.brain = None # Se inicializarán en run()
 
     def run(self):
         self.db_manager = DatabaseManager(self.db_path)
         self.file_ops = FileManager(self.db_path)
-        self.brain = CognitiveGraph(self.db_manager)
+        self.brain = CognitiveGraph(self.db_manager) # Se crea la instancia con el db_manager correcto
         cnt = 0; conn = self.db_manager.get_connection()
-        for t in self.tasks:
-            full = os.path.join(self.base, t['target_folder'])
-            ok, msg, _ = self.file_ops.safe_move_file(t['file_id'], t['src'], full, t['new_name'])
+        for t in self.tasks: # t es un dict con file_id, src, target_folder, new_name, ngrams
+            # Usar la carpeta base seleccionada en la GUI para construir la ruta de destino completa
+            full_target_folder = os.path.join(self.base, t['target_folder'])
+            ok, msg, _ = self.file_ops.safe_move_file(t['file_id'], t['src'], full_target_folder, t['new_name'], is_simulation=self.is_simulation)
             if ok:
-                self.log_signal.emit(f"✔ OK: {os.path.basename(t['src'])}")
+                log_prefix = "✔ SIMULADO:" if self.is_simulation else "✔ OK:"
+                self.log_signal.emit(f"{log_prefix} {os.path.basename(t['src'])}")
                 cnt += 1
                 
-                # --- APRENDIZAJE POR CONFIRMACIÓN (v2.0) ---
-                # Cualquier acción confirmada por el usuario es un refuerzo positivo.
-                # Usamos learn_from_correction para dar un impulso fuerte y directo.
-                logger.info(f"Reforzando aprendizaje para file_id {t['file_id']}. Categoría confirmada: {t['target_folder'].split(os.sep)[0]}")
-                self.brain.learn_from_correction(t['ngrams'], t['target_folder'].split(os.sep)[0])
+                if not self.is_simulation:
+                    # --- APRENDIZAJE POR CONFIRMACIÓN (v2.0) ---
+                    # Cualquier acción confirmada por el usuario es un refuerzo positivo.
+                    # Usamos learn_from_correction para dar un impulso fuerte y directo.
+                    logger.info(f"Reforzando aprendizaje para file_id {t['file_id']}. Categoría confirmada: {t['target_folder'].split(os.sep)[0]}")
+                    self.brain.learn_from_correction(t['ngrams'], t['target_folder'].split(os.sep)[0])
 
-                conn.execute("UPDATE knowledge_index SET is_gold_standard=1, inferred_title=?, inferred_category=? WHERE file_id=?", (t['new_name'], t['target_folder'], t['file_id'])) # Marcado como verificado
-                conn.commit()
-            else: self.log_signal.emit(f"❌ {msg}")
-        conn.close(); self.file_ops.prune_empty_folders(self.base); self.finished_signal.emit(cnt)
+                    # Actualizar el estado en la DB
+                    conn.execute("UPDATE knowledge_index SET is_gold_standard=1, inferred_title=?, inferred_category=? WHERE file_id=?", (t['new_name'], t['target_folder'], t['file_id']))
+                    conn.commit()
+            else: 
+                self.log_signal.emit(f"❌ {msg}")
+        conn.close() # La limpieza de carpetas se hace en safe_move_file
+        self.finished_signal.emit(cnt) # No es necesario llamar a prune_empty_folders aquí
 
 # --- SETTINGS (FIXED) ---
 class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
@@ -115,9 +123,15 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
         
         tab1 = QWidget(); l1 = QFormLayout(tab1)
         self.inp_ign = QLineEdit(self.settings.get('ignore_list', ''))
+        self.inp_col = QLineEdit(self.settings.get('collision_policy', 'rename'))
         self.chk_prune = QCheckBox("Eliminar carpetas vacías"); self.chk_prune.setChecked(self.settings.get('pruning_enabled')=='1')
         l1.addRow("Ignorar Carpetas:", self.inp_ign)
+        l1.addRow("Gestión de Colisiones (rename|overwrite|skip):", self.inp_col)
         l1.addRow("Higiene:", self.chk_prune)
+        
+        btn_reset_stops = QPushButton("Restaurar Stopwords por Defecto")
+        btn_reset_stops.clicked.connect(self.reset_stopwords)
+        l1.addRow(btn_reset_stops)
         tabs.addTab(tab1, "General")
         
         tab2 = QWidget(); l2 = QVBoxLayout(tab2)
@@ -131,7 +145,7 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
         # --- NUEVA PESTAÑA DE REGLAS ---
         tab3 = QWidget(); l3 = QVBoxLayout(tab3)
         l3.addWidget(QLabel("Reglas de Categorización Dinámica:"))
-        self.tbl_rules = QTableWidget()
+        self.tbl_rules = QTableWidget() # Usamos QTableWidget aquí por simplicidad de edición
         self.tbl_rules.setColumnCount(4)
         self.tbl_rules.setHorizontalHeaderLabels(["ID", "Categoría Primaria", "Categoría Secundaria", "Palabra Clave"])
         self.tbl_rules.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -150,6 +164,9 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
         
         lay.addWidget(tabs)
         btn = QPushButton("Guardar Cambios"); btn.clicked.connect(self.save); lay.addWidget(btn)
+
+    def reset_stopwords(self):
+        self.txt_stop.setPlainText(DEFAULT_STOPWORDS)
 
     def load_rules_to_table(self):
         conn = self.db.get_connection()
@@ -181,6 +198,7 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
     def save(self):
         conn = self.db.get_connection()
         conn.execute("UPDATE app_settings SET value=? WHERE key='ignore_list'", (self.inp_ign.text(),))
+        conn.execute("UPDATE app_settings SET value=? WHERE key='collision_policy'", (self.inp_col.text(),))
         conn.execute("UPDATE app_settings SET value=? WHERE key='pruning_enabled'", ('1' if self.chk_prune.isChecked() else '0',))
         clean_stops = ",".join([s.strip() for s in self.txt_stop.toPlainText().replace('\n', ',').split(',') if s.strip()])
         conn.execute("UPDATE app_settings SET value=? WHERE key='stopwords_list'", (clean_stops,))
@@ -202,10 +220,57 @@ class SettingsDialog(QDialog): # Cambiado a QDialog para modalidad correcta
         QMessageBox.information(self, "Guardado", "Configuración guardada.")
         self.accept()
 
+class ScanOptionsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Opciones de Análisis")
+        self.layout = QVBoxLayout(self)
+        
+        # Profundidad
+        self.recursive_check = QCheckBox("Analizar subcarpetas (recursivo)"); self.recursive_check.setChecked(True)
+        self.layout.addWidget(self.recursive_check)
+
+        # Forzar re-análisis
+        self.reanalyze_check = QCheckBox("Forzar re-análisis de todos los archivos"); self.reanalyze_check.setChecked(False)
+        self.layout.addWidget(self.reanalyze_check)
+
+        # Filtros
+        group = QGroupBox("Filtros de Archivo")
+        form = QFormLayout()
+        self.ext_include = QLineEdit("*.pdf, *.docx, *.txt"); form.addRow("Incluir extensiones:", self.ext_include)
+        self.ext_exclude = QLineEdit("*.tmp, *.log"); form.addRow("Excluir extensiones:", self.ext_exclude)
+        self.min_size = QSpinBox(); self.min_size.setRange(0, 100000); self.min_size.setSuffix(" KB"); form.addRow("Tamaño mínimo:", self.min_size)
+        self.max_size = QSpinBox(); self.max_size.setRange(0, 100000); self.max_size.setSuffix(" MB"); form.addRow("Tamaño máximo:", self.max_size)
+        self.mod_after = QDateEdit(); self.mod_after.setCalendarPopup(True); self.mod_after.setDate(QDate(2000,1,1)); form.addRow("Modificado después de:", self.mod_after)
+        group.setLayout(form)
+        self.layout.addWidget(group)
+
+        # Botones
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        self.layout.addWidget(self.buttons)
+
+    def get_options(self):
+        return {
+            "recursive": self.recursive_check.isChecked(),
+            "reanalyze_all": self.reanalyze_check.isChecked(),
+            "ext_include": [e.strip() for e in self.ext_include.text().split(',') if e.strip()],
+            "ext_exclude": [e.strip() for e in self.ext_exclude.text().split(',') if e.strip()],
+            "min_size_kb": self.min_size.value(),
+            "max_size_mb": self.max_size.value(),
+            "mod_after": self.mod_after.date().toPython()
+        }
+
+    @staticmethod
+    def getScanOptions(parent=None):
+        dialog = ScanOptionsDialog(parent)
+        return dialog.get_options() if dialog.exec() else None
+
 # --- APP ---
 class ArchxpApp(QMainWindow):
     def __init__(self):
-        super().__init__()
+        super().__init__(); self.target_folder = ""
         self.setWindowTitle("Archxp.ai - Diagnostic v1.8")
         self.resize(1500, 950)
         self.db_path = os.path.join(os.getcwd(), "archxp_core.db")
@@ -217,50 +282,100 @@ class ArchxpApp(QMainWindow):
 
     def init_ui(self):
         main = QWidget(); self.setCentralWidget(main); lay = QHBoxLayout(main)
+        
+        # Layout principal con pestañas
+        self.tabs = QTabWidget()
+        main_view = QWidget()
+        history_view = QWidget()
+        self.tabs.addTab(main_view, "Análisis Principal")
+        self.tabs.addTab(history_view, "Historial de Transacciones")
+        lay.addWidget(self.tabs)
+
+        # --- Pestaña Principal ---
+        main_layout = QHBoxLayout(main_view)
         splitter = QSplitter(Qt.Horizontal)
         
-        left = QWidget(); l_lay = QVBoxLayout(left)
+        left_panel = QWidget(); l_lay = QVBoxLayout(left_panel)
         top = QHBoxLayout()
         self.btn_sel = QPushButton("📂 Carpeta"); self.btn_sel.clicked.connect(self.sel)
         self.btn_ana = QPushButton("🧠 Analizar"); self.btn_ana.clicked.connect(self.scan); self.btn_ana.setEnabled(False)
         self.btn_tgl = QPushButton("☑ Todo"); self.btn_tgl.clicked.connect(self.tog); self.btn_tgl.setEnabled(False)
         self.btn_set = QPushButton("⚙ Config"); self.btn_set.clicked.connect(self.conf)
-        self.btn_run = QPushButton("⚡ EJECUTAR"); self.btn_run.clicked.connect(self.run_op); self.btn_run.setVisible(False)
+        self.btn_sim = QPushButton("🔬 Simular"); self.btn_sim.setObjectName("SimulateButton"); self.btn_sim.clicked.connect(lambda: self.run_op(simulation=True)); self.btn_sim.setVisible(False)
+        self.btn_run = QPushButton("⚡ EJECUTAR"); self.btn_run.clicked.connect(lambda: self.run_op(simulation=False)); self.btn_run.setVisible(False)
         self.btn_run.setStyleSheet(f"background-color: {CURRENT_THEME['success']}; color: white;")
         
-        top.addWidget(self.btn_sel); top.addWidget(self.btn_ana); top.addWidget(self.btn_tgl); top.addWidget(self.btn_set); top.addStretch(); top.addWidget(self.btn_run)
+        top.addWidget(self.btn_sel); top.addWidget(self.btn_ana); top.addWidget(self.btn_tgl); top.addWidget(self.btn_set); top.addStretch(); top.addWidget(self.btn_sim); top.addWidget(self.btn_run)
         l_lay.addLayout(top)
-        
-        self.tbl = QTableWidget(); self.tbl.setColumnCount(7)
-        self.tbl.setHorizontalHeaderLabels(["ID", "Original", "Cat (Edit)", "Título (Edit)", "Conf.", "Acción", "Meta"])
-        self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch); self.tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        self.tbl.hideColumn(0); self.tbl.hideColumn(6); self.tbl.setAlternatingRowColors(True)
-        self.tbl.itemClicked.connect(self.insp)
+
+        # Vista de Árbol en lugar de tabla
+        self.tree = QTreeWidget(); self.tree.setColumnCount(5)
+        self.tree.setHeaderLabels(["Archivo / Categoría", "Título Sugerido", "Conf.", "Acción", "Ruta Original"])
+        self.tree.setColumnHidden(4, True) # Ocultar ruta original
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.itemClicked.connect(self.insp)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.open_context_menu)
+        self.tree.setSelectionMode(QTreeWidget.ExtendedSelection)
         
         # Panel inferior con la consola de diagnóstico
         bottom_panel = QSplitter(Qt.Vertical)
-        bottom_panel.addWidget(self.tbl)
+        bottom_panel.addWidget(self.tree)
         
         console_widget = QWidget()
         console_layout = QVBoxLayout(console_widget)
         console_layout.setContentsMargins(0,5,0,0)
         console_layout.addWidget(QLabel("📜 Consola de Diagnóstico en Tiempo Real"))
-        self.console = QPlainTextEdit(); self.console.setReadOnly(True); self.console.setFont(QFont("Consolas", 9));
+        self.console = QPlainTextEdit(); self.console.setReadOnly(True); self.console.setFont(QFont("Consolas", 8));
         console_layout.addWidget(self.console)
         bottom_panel.addWidget(console_widget)
         bottom_panel.setSizes([600, 200])
         l_lay.addWidget(bottom_panel)
-        splitter.addWidget(left)
+        splitter.addWidget(left_panel)
         
         self.ins = QFrame(); self.ins.setObjectName("InspectorPanel"); self.ins.setFixedWidth(450)
         i_lay = QVBoxLayout(self.ins); i_lay.addWidget(QLabel("🔬 INSPECTOR"))
         self.lbl_f = QLabel("-"); self.lbl_f.setStyleSheet(f"color: {CURRENT_THEME['accent']}; font-weight: bold;"); i_lay.addWidget(self.lbl_f)
-        i_lay.addWidget(QLabel("Confianza:")); self.bar = QProgressBar(); self.bar.setTextVisible(True); i_lay.addWidget(self.bar)
         
+        # Dashboard de estadísticas
+        stats_group = QGroupBox("Estadísticas del Análisis")
+        stats_layout = QFormLayout()
+        self.stat_total_files = QLabel("0"); stats_layout.addRow("Archivos a procesar:", self.stat_total_files)
+        self.stat_total_size = QLabel("0 MB"); stats_layout.addRow("Espacio a organizar:", self.stat_total_size)
+        self.stat_avg_conf = QLabel("0%"); stats_layout.addRow("Confianza promedio:", self.stat_avg_conf)
+        stats_group.setLayout(stats_layout)
+        i_lay.addWidget(stats_group)
+
         grp_n = QGroupBox("Top N-gramas (Diversos)"); self.lst_n = QTextEdit(); self.lst_n.setReadOnly(True); v=QVBoxLayout(); v.addWidget(self.lst_n); grp_n.setLayout(v); i_lay.addWidget(grp_n)
         grp_r = QGroupBox("Datos Ricos"); self.txt_r = QTextEdit(); self.txt_r.setReadOnly(True); self.txt_r.setMaximumHeight(100); v2=QVBoxLayout(); v2.addWidget(self.txt_r); grp_r.setLayout(v2); i_lay.addWidget(grp_r)
         
-        i_lay.addStretch(); splitter.addWidget(self.ins); splitter.setSizes([1000, 450]); lay.addWidget(splitter)
+        i_lay.addStretch(); splitter.addWidget(self.ins); splitter.setSizes([1000, 450]); main_layout.addWidget(splitter)
+
+        # --- Pestaña de Historial ---
+        history_layout = QVBoxLayout(history_view)
+        history_layout.addWidget(QLabel("Historial de operaciones de archivos. Selecciona una para deshacer."))
+        self.tbl_history = QTableWidget()
+        self.tbl_history.setColumnCount(5)
+        self.tbl_history.setHorizontalHeaderLabels(["ID", "Operación", "Ruta Original", "Ruta Nueva", "Fecha"])
+        self.tbl_history.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.tbl_history.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tbl_history.setColumnHidden(0, True)
+        self.tbl_history.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_history.setEditTriggers(QTableWidget.NoEditTriggers)
+        history_layout.addWidget(self.tbl_history)
+
+        history_buttons = QHBoxLayout()
+        btn_refresh_history = QPushButton("Refrescar Historial")
+        btn_refresh_history.clicked.connect(self.load_history)
+        btn_undo = QPushButton("Deshacer Operación Seleccionada")
+        btn_undo.clicked.connect(self.undo_transaction)
+        history_buttons.addWidget(btn_refresh_history)
+        history_buttons.addWidget(btn_undo)
+        history_layout.addLayout(history_buttons)
+
+        self.tabs.currentChanged.connect(self.tab_changed)
 
     def apply_styles(self): 
         self.setStyleSheet(STYLESHEET)
@@ -270,6 +385,10 @@ class ArchxpApp(QMainWindow):
         logger.addHandler(handler)
         handler.new_record.connect(self.log)
         logger.info("GUI iniciada y logger conectado.")
+
+    def tab_changed(self, index):
+        if self.tabs.tabText(index) == "Historial de Transacciones":
+            self.load_history()
 
     def log(self, m): self.console.appendPlainText(m)
     
@@ -282,14 +401,18 @@ class ArchxpApp(QMainWindow):
         SettingsDialog(self.db_path, self).exec()
     
     def scan(self): 
-        self.btn_ana.setEnabled(False); self.btn_run.setVisible(False); self.tbl.setRowCount(0)
-        self.w = ScanWorker(self.target_folder, self.db_path); self.w.finished.connect(self.done); self.w.start()
+        options = ScanOptionsDialog.getScanOptions(self)
+        if not options: return
+
+        self.btn_ana.setEnabled(False); self.btn_run.setVisible(False); self.btn_sim.setVisible(False); self.tree.clear()
+        self.w = ScanWorker(self.target_folder, self.db_path, options); self.w.finished.connect(self.done); self.w.start()
     
     def done(self, s): self.btn_ana.setEnabled(True); self.btn_tgl.setEnabled(True); self.fill()
     
     def fill(self):
         conn = self.db_manager.get_connection(); cur = conn.cursor()
-        # 1. Obtener todos los documentos pendientes
+        self.tree.clear()
+
         cur.execute("""
             SELECT f.id, f.file_path, f.file_name, k.smart_metadata, k.minhash_signature
             FROM library_files f 
@@ -298,73 +421,222 @@ class ArchxpApp(QMainWindow):
         """, (self.target_folder + '%',))
         rows = cur.fetchall()
         
-        # 2. --- ANÁLISIS GLOBAL POR CLUSTERING ---
-        # El clusterer nos dará sugerencias consistentes para grupos de archivos.
         clusterer = DocumentClusterer(self.db_manager)
         clustered_suggestions = clusterer.generate_clustered_suggestions(rows)
 
-        self.tbl.setRowCount(len(rows))
-        for i, r in enumerate(rows):
-            # 3. Usar la sugerencia del clúster si existe, si no, la individual
-            suggestion = clustered_suggestions.get(r['id'])
-            if suggestion:
-                res = suggestion
-            else: # Fallback por si un archivo no entró en el clustering
-                res = self.logic.suggest_organization(r['file_name'], r['smart_metadata'])
+        # Agrupar por categoría para la vista de árbol
+        grouped_by_cat = {}
+        total_size = 0
+        total_conf = 0
 
-            tgt, name = res['target_folder'], res['new_name']
-            meta = json.loads(r['smart_metadata'] or "{}"); sc = meta.get('identity', {}).get('confidence_score', 0)
-            conf, bg = f"{sc}%", QColor(CURRENT_THEME['bg_main'])
+        for r in rows:
+            # Ahora confiamos en que el clusterer nos da la sugerencia para cada archivo.
+            res = clustered_suggestions.get(r['id'])
+            if not res: continue # Si por alguna razón no hay sugerencia, lo omitimos.
+            cat_key = res['target_folder']
+            if cat_key not in grouped_by_cat:
+                grouped_by_cat[cat_key] = []
             
-            self.tbl.setItem(i,0,QTableWidgetItem(str(r['id'])))
-            it_path = QTableWidgetItem(r['file_name']); it_path.setData(Qt.UserRole, r['file_path']); self.tbl.setItem(i,1,it_path)
-            it_c = QTableWidgetItem(tgt); it_c.setBackground(bg); it_c.setData(Qt.UserRole, tgt); self.tbl.setItem(i,2,it_c) # Guardar sugerencia original
-            it_n = QTableWidgetItem(name); it_n.setBackground(bg); self.tbl.setItem(i,3,it_n)
-            self.tbl.setItem(i,4,QTableWidgetItem(conf))
-            cw = QWidget(); chk = QCheckBox(); chk.setChecked(True); hl = QHBoxLayout(cw); hl.addWidget(chk); hl.setAlignment(Qt.AlignCenter); hl.setContentsMargins(0,0,0,0); self.tbl.setCellWidget(i,5,cw)
-            self.tbl.setItem(i,6,QTableWidgetItem(r['smart_metadata']))
+            meta = json.loads(r['smart_metadata'] or "{}")
+            conf = meta.get('identity', {}).get('confidence_score', 0)
+            
+            # Usar título inferido del motor si existe
+            inferred_title = meta.get('inferred_title_proposal', res['new_name'])
+
+            grouped_by_cat[cat_key].append({
+                "id": r['id'], "file_name": r['file_name'], "file_path": r['file_path'],
+                "new_name": inferred_title, "conf": conf, "meta": r['smart_metadata']
+            })
+            
+            try: total_size += os.path.getsize(r['file_path'])
+            except: pass
+            total_conf += conf
+
+        # Poblar el árbol
+        for cat, files in sorted(grouped_by_cat.items()):
+            parent = QTreeWidgetItem(self.tree, [f"{cat} ({len(files)} archivos)"])
+            parent.setFlags(parent.flags() | Qt.ItemFlag.ItemIsTristate | Qt.ItemFlag.ItemIsUserCheckable)
+            parent.setCheckState(3, Qt.Checked)
+            
+            for f in files:
+                child = QTreeWidgetItem(parent)
+                child.setFlags(child.flags() | Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsUserCheckable)
+                child.setCheckState(3, Qt.Checked)
+                child.setText(0, f['file_name'])
+                child.setText(1, f['new_name'])
+                child.setText(2, f"{f['conf']}%")
+                child.setText(4, f['file_path']) # Ruta original oculta
+                child.setData(0, Qt.UserRole, f) # Guardar todos los datos en el item
+
+        self.tree.expandAll()
         conn.close()
-        self.tbl.resizeColumnsToContents()
-        self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch); self.tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        
+        # Actualizar dashboard
+        self.stat_total_files.setText(str(len(rows)))
+        self.stat_total_size.setText(f"{total_size / (1024*1024):.2f} MB")
+        self.stat_avg_conf.setText(f"{total_conf / len(rows):.1f}%" if rows else "0%")
+
         logger.info(f"Tabla actualizada. Mostrando {len(rows)} archivos pendientes de revisión.")
-        if rows: self.btn_run.setVisible(True)
+        if rows: self.btn_run.setVisible(True); self.btn_sim.setVisible(True)
 
     def insp(self, item):
-        row = item.row(); meta = self.tbl.item(row, 6).text(); self.lbl_f.setText(self.tbl.item(row, 1).text())
-        try:
-            m = json.loads(meta); ctx = m.get('context_learning', {})
-            self.bar.setValue(m.get('identity', {}).get('confidence_score', 0))
-            self.lst_n.setText("\n".join([f"• {s}" for s in m.get('fingerprint', {}).get('shingle_samples', [])]))
-            rich = ctx.get('rich_data', {})
-            self.txt_r.setText(f"Años: {rich.get('years')}\nEmails: {rich.get('emails')}")
-        except: pass
+        data = item.data(0, Qt.UserRole)
+        if data: # Es un archivo (los padres no tienen data)
+            meta = data.get('meta', '{}')
+            self.lbl_f.setText(data.get('file_name'))
+            try:
+                m = json.loads(meta); ctx = m.get('context_learning', {})
+                self.lst_n.setText("\n".join([f"• {s}" for s in m.get('fingerprint', {}).get('shingle_samples', [])]))
+                rich = ctx.get('rich_data', {})
+                years_str = ", ".join(rich.get('years', []))
+                emails_str = ", ".join(rich.get('emails', []))
+                self.txt_r.setText(f"Años: {years_str}\nEmails: {emails_str}")
+            except: pass
 
-    def tog(self): self.all_selected = not self.all_selected; [self.tbl.cellWidget(i,5).findChild(QCheckBox).setChecked(self.all_selected) for i in range(self.tbl.rowCount())]
+    def open_context_menu(self, position):
+        menu = QMenu()
+        selected_items = self.tree.selectedItems()
+        if not selected_items: return
+
+        is_file = not selected_items[0].childCount()
+
+        if is_file:
+            menu.addAction("Abrir archivo").triggered.connect(lambda: os.startfile(selected_items[0].text(4)))
+            menu.addAction("Abrir carpeta contenedora").triggered.connect(lambda: os.startfile(os.path.dirname(selected_items[0].text(4))))
+            menu.addSeparator()
+            menu.addAction("Ignorar este archivo (marcar como verificado)").triggered.connect(self.ignore_selected_files)
+            menu.addAction("Restablecer sugerencia de título").triggered.connect(self.reset_suggestion)
+        
+        # Acción de edición en lote
+        change_cat_action = menu.addAction("Cambiar categoría de destino...")
+        change_cat_action.triggered.connect(self.bulk_change_category)
+
+        menu.exec(self.tree.viewport().mapToGlobal(position))
+
+    def ignore_selected_files(self):
+        conn = self.db_manager.get_connection()
+        for item in self.tree.selectedItems():
+            if not item.childCount():
+                data = item.data(0, Qt.UserRole)
+                conn.execute("UPDATE knowledge_index SET is_gold_standard=1 WHERE file_id=?", (data['id'],))
+                item.setHidden(True)
+        conn.commit(); conn.close()
+        logger.info(f"{len(self.tree.selectedItems())} archivos marcados para ser ignorados.")
+
+    def reset_suggestion(self):
+        for item in self.tree.selectedItems():
+            if not item.childCount(): # Es un archivo
+                data = item.data(0, Qt.UserRole)
+                res = self.logic.suggest_organization(data['file_name'], data['meta'])
+                # Esto es complejo, requiere mover el item en el árbol.
+                # Por ahora, solo reseteamos el nombre del título.
+                meta = json.loads(data['meta'])
+                inferred_title = meta.get('inferred_title_proposal', res['new_name'])
+                item.setText(1, inferred_title)
+                logger.info(f"Sugerencia de título para '{data['file_name']}' reseteada.")
+
+    def bulk_change_category(self):
+        new_cat_text, ok = QLineEdit.getText(self, "Cambio de Categoría en Lote", "Nueva Categoría de Destino (Ej: Principal/Sub):")
+        if ok and new_cat_text:
+            selected_items = self.tree.selectedItems()
+            
+            # Encontrar o crear el nuevo nodo de categoría padre
+            new_parent_item = None
+            for i in range(self.tree.topLevelItemCount()):
+                parent = self.tree.topLevelItem(i)
+                if parent.text(0).startswith(new_cat_text):
+                    new_parent_item = parent
+                    break
+            
+            if not new_parent_item:
+                new_parent_item = QTreeWidgetItem(self.tree, [f"{new_cat_text} (0 archivos)"])
+                new_parent_item.setFlags(new_parent_item.flags() | Qt.ItemFlag.ItemIsTristate | Qt.ItemFlag.ItemIsUserCheckable)
+                new_parent_item.setCheckState(3, Qt.Checked)
+
+            # Mover los items seleccionados
+            for item in selected_items:
+                if not item.childCount(): # Solo mover archivos
+                    old_parent = item.parent()
+                    old_parent.removeChild(item)
+                    new_parent_item.addChild(item)
+                    
+                    # Actualizar contador de padres
+                    old_parent.setText(0, f"{old_parent.text(0).split(' (')[0]} ({old_parent.childCount()} archivos)")
+                    new_parent_item.setText(0, f"{new_parent_item.text(0).split(' (')[0]} ({new_parent_item.childCount()} archivos)")
+            
+            logger.info(f"{len(selected_items)} archivos movidos a la categoría '{new_cat_text}' en la vista.")
+
+    def tog(self): 
+        self.all_selected = not self.all_selected
+        root = self.tree.invisibleRootItem()
+        for i in range(root.childCount()):
+            cat_item = root.child(i)
+            new_state = Qt.Checked if self.all_selected else Qt.Unchecked
+            cat_item.setCheckState(3, new_state)
+            # Corregido: Aplicar el estado a todos los hijos también
+            for j in range(cat_item.childCount()):
+                cat_item.child(j).setCheckState(3, new_state)
     
-    def run_op(self):
+    def run_op(self, simulation=False):
         tasks = []
-        for i in range(self.tbl.rowCount()):
-            if self.tbl.cellWidget(i,5).findChild(QCheckBox).isChecked():
-                # Comprobar si el usuario editó la categoría
-                original_category = self.tbl.item(i,2).data(Qt.UserRole) # Recuperar sugerencia original
-                current_category = self.tbl.item(i,2).text()
-                was_edited = original_category != current_category
-                
-                # Extraer ngrams para el aprendizaje
-                meta = json.loads(self.tbl.item(i,6).text() or '{}')
-                ngrams = meta.get('context_learning', {}).get('top_50_ngrams', [])
+        root = self.tree.invisibleRootItem()
+        for i in range(root.childCount()):
+            cat_item = root.child(i)
+            for j in range(cat_item.childCount()):
+                file_item = cat_item.child(j)
+                if file_item.checkState(3) == Qt.Checked:
+                    data = file_item.data(0, Qt.UserRole)
+                    meta = json.loads(data.get('meta', '{}'))
+                    ngrams = meta.get('context_learning', {}).get('top_50_ngrams', [])
+                    
+                    task = {
+                        "file_id": data['id'],
+                        "src": data['file_path'],
+                        "target_folder": cat_item.text(0).split(' (')[0], # Categoría del padre
+                        "new_name": file_item.text(1), # Título (puede ser editado)
+                        "ngrams": ngrams
+                    }
+                    tasks.append(task)
 
-                tasks.append({
-                    "file_id": int(self.tbl.item(i,0).text()),
-                    # Usamos la ruta completa desde la DB para evitar problemas con subcarpetas
-                    # El `item(i,1)` solo tiene el nombre del archivo, no su ruta relativa.
-                    "src": self.tbl.item(i,1).data(Qt.UserRole),
-                    "target_folder": current_category, "new_name": self.tbl.item(i,3).text(),
-                    "was_edited": was_edited, "ngrams": ngrams
-                })
         if not tasks: return
-        if QMessageBox.question(self, "Confirmar", f"¿Procesar {len(tasks)}?", QMessageBox.Yes|QMessageBox.No) == QMessageBox.Yes:
-            self.btn_run.setEnabled(False)
-            self.ew = ExecutionWorker(tasks, self.target_folder, self.db_path); self.ew.log_signal.connect(lambda msg: logger.info(f"EJECUCIÓN: {msg}")); self.ew.finished_signal.connect(lambda: [self.scan(), self.btn_run.setEnabled(True)]); self.ew.start()
+        action_verb = "simular" if simulation else "procesar"
+        if QMessageBox.question(self, "Confirmar", f"¿{action_verb.title()} {len(tasks)} archivos?", QMessageBox.Yes|QMessageBox.No) == QMessageBox.Yes:
+            self.btn_run.setEnabled(False); self.btn_sim.setEnabled(False)
+            self.ew = ExecutionWorker(tasks, self.target_folder, self.db_path, simulation)
+            self.ew.log_signal.connect(lambda msg: logger.info(f"EJECUCIÓN: {msg}"))
+            self.ew.finished_signal.connect(lambda: [self.scan() if not simulation else None, self.btn_run.setEnabled(True), self.btn_sim.setEnabled(True)])
+            self.ew.start()
 
+    def load_history(self):
+        self.tbl_history.setRowCount(0)
+        conn = self.db_manager.get_connection()
+        rows = conn.execute("SELECT trans_id, operation_type, original_path, new_path, timestamp FROM Transactions ORDER BY timestamp DESC LIMIT 500").fetchall()
+        self.tbl_history.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            self.tbl_history.setItem(i, 0, QTableWidgetItem(str(r['trans_id'])))
+            self.tbl_history.setItem(i, 1, QTableWidgetItem(r['operation_type']))
+            self.tbl_history.setItem(i, 2, QTableWidgetItem(r['original_path']))
+            self.tbl_history.setItem(i, 3, QTableWidgetItem(r['new_path']))
+            self.tbl_history.setItem(i, 4, QTableWidgetItem(r['timestamp']))
+        conn.close()
+
+    def undo_transaction(self):
+        selected_rows = self.tbl_history.selectionModel().selectedRows()
+        if not selected_rows: return
+        
+        row_idx = selected_rows[0].row()
+        trans_id = int(self.tbl_history.item(row_idx, 0).text())
+        original_path = self.tbl_history.item(row_idx, 2).text()
+        new_path = self.tbl_history.item(row_idx, 3).text()
+
+        if QMessageBox.question(self, "Confirmar Deshacer", f"¿Mover '{os.path.basename(new_path)}' de vuelta a '{os.path.dirname(original_path)}'?", QMessageBox.Yes|QMessageBox.No) != QMessageBox.Yes:
+            return
+
+        fm = FileManager(self.db_path)
+        success, msg = fm.undo_move(trans_id, new_path, original_path)
+        if success:
+            QMessageBox.information(self, "Éxito", "La operación se ha deshecho correctamente.")
+            self.load_history()
+        else:
+            QMessageBox.critical(self, "Error", f"No se pudo deshacer la operación: {msg}")
 if __name__ == "__main__": app = QApplication(sys.argv); window = ArchxpApp(); window.show(); sys.exit(app.exec())

@@ -56,7 +56,7 @@ QSlider::handle:horizontal {{ background: {CURRENT_THEME['accent']}; border: 1px
 """
 
 class ScanWorker(QThread):
-    finished = Signal(dict)
+    finished = Signal(dict, dict) # Cambio: stats(dict), suggestions(dict)
     def __init__(self, folder, db_path, scan_options):
         super().__init__(); self.folder=folder; self.db_path=db_path; self.scan_options = scan_options
     def run(self):
@@ -103,10 +103,33 @@ class ScanWorker(QThread):
                         stats["skipped"] += 1
             
             logger.info(f"Scan finalizado. Procesados: {stats['processed']}, Omitidos/Errores: {stats['skipped']}")
-            self.finished.emit(stats)
+            
+            # AL FINAL DEL ESCANEO, DENTRO DEL HILO:
+            logger.info("Iniciando clustering en segundo plano...")
+            
+            # Necesitamos una conexión fresca para leer lo que acabamos de insertar
+            # Nota: Es seguro crear un DatabaseManager aquí porque estamos en un hilo
+            temp_db = DatabaseManager(self.db_path)
+            conn = temp_db.get_connection()
+            rows = conn.execute("""
+                SELECT f.id, k.inferred_title, k.embedding_blob
+                FROM library_files f 
+                JOIN knowledge_index k ON f.id=k.file_id 
+                WHERE (k.is_gold_standard IS NULL OR k.is_gold_standard = 0)
+            """).fetchall()
+            
+            # Convertir rows a lista de diccionarios para el clusterer
+            pending_docs = [dict(row) for row in rows]
+            
+            clusterer = DocumentClusterer(temp_db)
+            suggestions = clusterer.generate_clustered_suggestions(pending_docs)
+            
+            conn.close()
+            
+            self.finished.emit(stats, suggestions) # Emitimos los resultados calculados
         except Exception as e:
             logger.error(f"❌ Error fatal en el worker de escaneo: {e}", exc_info=True)
-            self.finished.emit({"processed": 0, "skipped": 0, "errors": 1, "start_time": 0})
+            self.finished.emit({"processed": 0, "skipped": 0, "errors": 1, "start_time": 0}, {})
 
 class ExecutionWorker(QThread):
     log_signal = Signal(str); finished_signal = Signal(int)
@@ -468,9 +491,12 @@ class ArchxpApp(QMainWindow):
         self.w.finished.connect(self.done)
         self.w.start()
     
-    def done(self, s): self.btn_ana.setEnabled(True); self.btn_tgl.setEnabled(True); self.fill()
+    def done(self, stats, suggestions): # Recibir suggestions
+        self.btn_ana.setEnabled(True)
+        self.btn_tgl.setEnabled(True)
+        self.fill(suggestions_cache=suggestions)
     
-    def fill(self):
+    def fill(self, suggestions_cache=None):
         conn = self.db_manager.get_connection(); cur = conn.cursor()
         self.tree.clear()
 
@@ -482,8 +508,7 @@ class ArchxpApp(QMainWindow):
         """, (self.target_folder + '%',))
         rows = cur.fetchall()
         
-        clusterer = DocumentClusterer(self.db_manager)
-        clustered_suggestions = clusterer.generate_clustered_suggestions(rows)
+        clustered_suggestions = suggestions_cache if suggestions_cache else {}
 
         # Agrupar por categoría para la vista de árbol
         grouped_by_cat = {}

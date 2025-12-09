@@ -4,7 +4,6 @@ import re
 import json
 import logging
 from archxp_brain import CognitiveGraph
-from archxp_ngram_categorizer import NGramCategorizer
 
 logger = logging.getLogger('archxp')
 
@@ -12,7 +11,6 @@ class FolderLogic:
     def __init__(self, db_manager):
         self.db = db_manager
         self.brain = CognitiveGraph(db_manager)
-        self.ngram_categorizer = NGramCategorizer(db_manager)
         self._rules_cache = None
 
     def _load_rules(self):
@@ -61,47 +59,36 @@ class FolderLogic:
     
     def infer_categories_dynamic(self, text_content, ngrams_list, filename=""):
         """
-        NUEVA: Categorización dinámica (1-5 categorías).
-        Usa el NGramCategorizer para generar categorías basadas en n-gramas.
-        
-        Returns:
-            Tuple: (categories_list, category_count, analysis_data)
+        MODIFICADO: Stub de compatibilidad. 
+        En v2.0, la categorización principal la hace el Clusterer (Vectores).
+        Aquí retornamos una categoría genérica basada en reglas simples si existen.
         """
-        # Usar el categorizador dinámico
-        analysis = self.ngram_categorizer.infer_categories_dynamic(
-            text_content, 
-            ngrams_list, 
-            filename
-        )
         
-        categories = analysis['categories']
+        # Lógica simplificada sin NGramCategorizer
+        matched_rules = []
+        cat1, cat2, cat3 = "General", "General", "General"
+
+        # Intento básico de usar reglas cacheadas si existen
+        rules = self._load_rules()
+        content_lower = (text_content + " " + filename).lower()
         
-        # Brain Boost: Potenciar categorías conocidas
+        for r in rules:
+            if r['keyword_trigger'].lower() in content_lower:
+                cat1 = r['category_primary']
+                cat2 = r['category_secondary'] or "General"
+                matched_rules.append(r['keyword_trigger'])
+                break # Prioridad a la primera regla encontrada
+        
+        # Brain Boost (Mantenemos esto, ya que archxp_brain sí existe)
         brain_boosts = self.brain.get_concept_boost(ngrams_list)
-        
-        # Retornar en formato compatible con llamadas antiguas (para transición)
-        # Parsear categorías: "Técnico/Manuales" o "Técnico/Manuales/General"
-        def parse_category(cat_str):
-            parts = cat_str.split('/')
-            if len(parts) >= 2:
-                return parts[0], parts[1]  # cat1, cat2
-            else:
-                return parts[0], "General"
-        
-        if len(categories) == 0:
-            cat1, cat2, cat3 = "General", "General", "General"
-        elif len(categories) == 1:
-            cat1, cat2 = parse_category(categories[0])
-            cat3 = "General"
-        elif len(categories) == 2:
-            cat1, cat2 = parse_category(categories[0])
-            _, cat3 = parse_category(categories[1])
-        else:
-            # Más de 2 categorías: usar la primera como cat1/cat2, segunda como cat3
-            cat1, cat2 = parse_category(categories[0])
-            _, cat3 = parse_category(categories[1])
-        
-        return cat1, cat2, cat3, analysis['matched_rules']
+        if not matched_rules and brain_boosts:
+            # Tomar la categoría con mayor peso en el cerebro
+            best_cat = max(brain_boosts, key=brain_boosts.get)
+            if best_cat:
+                cat1 = best_cat
+                cat2 = "Aprendido"
+
+        return cat1, cat2, cat3, matched_rules
 
     def suggest_organization(self, file_name, smart_metadata_json):
         meta = json.loads(smart_metadata_json) if smart_metadata_json else {}

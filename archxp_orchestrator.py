@@ -103,6 +103,36 @@ class PipelineOrchestrator:
             logger.critical(f"Fallo crítico al guardar el documento '{doc.file_path}' en la DB: {e}", exc_info=True)
             raise
 
+    def _calculate_confidence(self, doc: UniversalDocument) -> float:
+        """
+        Calcula un score de 0.0 a 1.0 basado en la riqueza de los metadatos extraídos.
+        """
+        score = 0.0
+
+        # 1. Validación de Estructura Visual (20%)
+        # Si hay un header visual limpio, sube la confianza.
+        if doc.visual_header and len(doc.visual_header) > 10:
+            score += 0.20
+
+        # 2. Validación de Entidades (NER) (30%)
+        # Si detectamos ORG o PER, es muy probable que sea un documento real.
+        if doc.detected_entities.get('ORG') or doc.detected_entities.get('PER'):
+            score += 0.30
+
+        # 3. Validación de Conceptos Clave (30%)
+        # Si hay más de 3 conceptos semánticos validados.
+        if len(doc.detected_concepts) >= 3:
+            score += 0.30
+        elif len(doc.detected_concepts) > 0:
+            score += 0.10
+
+        # 4. Longitud del Título Inferido (20%)
+        # Un título muy corto suele ser un error de extracción.
+        if len(doc.inferred_title) > 5 and doc.inferred_title != "Documento Desconocido":
+            score += 0.20
+
+        return round(min(score, 1.0), 2)
+
     def process_file(self, filepath: str) -> bool:
         """
         Ejecuta el pipeline completo para un único archivo.
@@ -135,8 +165,7 @@ class PipelineOrchestrator:
 
             # Paso 4: Construcción de Título
             doc.inferred_title = self.title_constructor.construct_title(doc)
-            # La confianza se podría añadir al constructor en el futuro
-            doc.confidence_score = 0.8 # Placeholder
+            doc.confidence_score = self._calculate_confidence(doc)
 
             # Paso 5: Persistencia en la Base de Datos
             self._save_document(doc)

@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from PySide6.QtCore import Qt, QThread, Signal, QDate
 from PySide6.QtGui import QIcon, QFont, QColor, QAction
 
-from archxp_ingestor import IngestionManager
+from archxp_orchestrator import PipelineOrchestrator
 from archxp_fileops import FileManager
 from archxp_schema import DatabaseManager, DEFAULT_STOPWORDS
 from datetime import datetime # Necesario para filtros de fecha
@@ -61,12 +61,51 @@ class ScanWorker(QThread):
         super().__init__(); self.folder=folder; self.db_path=db_path; self.scan_options = scan_options
     def run(self):
         try:
-            ingestor = IngestionManager(self.db_path)
-            logger.info(f"🚀 Iniciando Scan Inteligente en: {self.folder} con opciones: {self.scan_options}")
-            ingestor.scan_directory(self.folder, self.scan_options)
-            self.finished.emit(ingestor.stats)
+            orchestrator = PipelineOrchestrator(self.db_path)
+            stats = {"processed": 0, "skipped": 0, "errors": 0, "start_time": datetime.now()}
+            
+            opts = self.scan_options
+            reanalyze = opts.get('reanalyze_all', False)
+            
+            if reanalyze:
+                logger.warning("Modo 'Forzar re-análisis' activado. El orquestador v2.0 gestiona duplicados por hash; no se eliminarán entradas existentes.")
+
+            logger.info(f"🚀 Iniciando Scan v2.0 en: {self.folder} con opciones: {opts}")
+
+            # Prepare filters
+            ext_include = tuple(e.lower().replace('*', '') for e in opts.get('ext_include', []))
+            ext_exclude = tuple(e.lower().replace('*', '') for e in opts.get('ext_exclude', []))
+            min_size = opts.get('min_size_kb', 0) * 1024
+            max_size = opts.get('max_size_mb', 0) * 1024 * 1024 if opts.get('max_size_mb', 0) > 0 else -1
+            mod_after = opts.get('mod_after')
+
+            for root, _, files in os.walk(self.folder):
+                if not opts.get('recursive', True) and root != self.folder:
+                    break
+
+                for filename in files:
+                    filepath = os.path.join(root, filename)
+                    
+                    try:
+                        if ext_include and not any(filename.lower().endswith(ext) for ext in ext_include): continue
+                        if ext_exclude and any(filename.lower().endswith(ext) for ext in ext_exclude): continue
+                        
+                        file_stat = os.stat(filepath)
+                        if min_size > 0 and file_stat.st_size < min_size: continue
+                        if max_size != -1 and file_stat.st_size > max_size: continue
+                        if mod_after and datetime.fromtimestamp(file_stat.st_mtime).date() < mod_after: continue
+                    except OSError:
+                        stats['skipped'] += 1; continue
+
+                    if orchestrator.process_file(filepath):
+                        stats["processed"] += 1
+                    else:
+                        stats["skipped"] += 1
+            
+            logger.info(f"Scan finalizado. Procesados: {stats['processed']}, Omitidos/Errores: {stats['skipped']}")
+            self.finished.emit(stats)
         except Exception as e:
-            logger.error(f"❌ Error en scan: {e}")
+            logger.error(f"❌ Error fatal en el worker de escaneo: {e}", exc_info=True)
             self.finished.emit({"processed": 0, "skipped": 0, "errors": 1, "start_time": 0})
 
 class ExecutionWorker(QThread):
@@ -436,7 +475,7 @@ class ArchxpApp(QMainWindow):
         self.tree.clear()
 
         cur.execute("""
-            SELECT f.id, f.file_path, f.file_name, k.smart_metadata, k.minhash_signature
+            SELECT f.id, f.file_path, f.file_name, k.smart_metadata, k.inferred_title, k.embedding_blob
             FROM library_files f 
             LEFT JOIN knowledge_index k ON f.id=k.file_id 
             WHERE (k.is_gold_standard IS NULL OR k.is_gold_standard = 0) AND f.file_path LIKE ?
@@ -454,16 +493,16 @@ class ArchxpApp(QMainWindow):
         for r in rows:
             # Ahora confiamos en que el clusterer nos da la sugerencia para cada archivo.
             res = clustered_suggestions.get(r['id'])
-            if not res: continue # Si por alguna razón no hay sugerencia, lo omitimos.
-            cat_key = res['target_folder']
+            if not res: continue
+            cat_key = res['category']
             if cat_key not in grouped_by_cat:
                 grouped_by_cat[cat_key] = []
             
-            meta = json.loads(r['smart_metadata'] or "{}")
-            conf = meta.get('identity', {}).get('confidence_score', 0)
+            # La confianza ya no se calcula/almacena de la misma manera en v2.0. Usamos un placeholder.
+            conf = 80 # Placeholder
             
-            # Usar título inferido del motor si existe
-            inferred_title = meta.get('inferred_title_proposal', res['new_name'])
+            # El clusterer proporciona un título consistente para el grupo.
+            inferred_title = res['title']
             
             # Extraer extensión original del archivo
             _, file_ext = os.path.splitext(r['file_path'])
@@ -508,15 +547,20 @@ class ArchxpApp(QMainWindow):
     def insp(self, item):
         data = item.data(0, Qt.UserRole)
         if data: # Es un archivo (los padres no tienen data)
-            meta = data.get('meta', '{}')
+            meta_str = data.get('meta', '{}')
             self.lbl_f.setText(data.get('file_name'))
             try:
-                m = json.loads(meta); ctx = m.get('context_learning', {})
-                self.lst_n.setText("\n".join([f"• {s}" for s in m.get('fingerprint', {}).get('shingle_samples', [])]))
-                rich = ctx.get('rich_data', {})
-                years_str = ", ".join(rich.get('years', []))
-                emails_str = ", ".join(rich.get('emails', []))
-                self.txt_r.setText(f"Años: {years_str}\nEmails: {emails_str}")
+                meta = json.loads(meta_str)
+                # Mostrar conceptos detectados por el motor semántico v2.0
+                concepts = meta.get('detected_concepts', [])
+                self.lst_n.setText("\n".join([f"• {s.title()}" for s in concepts]))
+                
+                # Mostrar entidades detectadas (NER)
+                entities = meta.get('detected_entities', {})
+                rich_text = []
+                for label, items in entities.items():
+                    if items: rich_text.append(f"{label}: {', '.join(items)}")
+                self.txt_r.setText("\n".join(rich_text) if rich_text else "N/A")
             except: pass
 
     def open_context_menu(self, position):
@@ -611,8 +655,8 @@ class ArchxpApp(QMainWindow):
                 file_item = cat_item.child(j)
                 if file_item.checkState(3) == Qt.Checked:
                     data = file_item.data(0, Qt.UserRole)
-                    meta = json.loads(data.get('meta', '{}'))
-                    ngrams = meta.get('context_learning', {}).get('top_50_ngrams', [])
+                    meta = json.loads(data.get('meta', '{}') or '{}')
+                    ngrams = meta.get('detected_concepts', []) # Usar los nuevos conceptos semánticos
                     
                     # Obtener título sin extensión y agregar la extensión original
                     suggested_title = file_item.text(1)  # Título (puede ser editado)

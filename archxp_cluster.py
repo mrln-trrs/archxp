@@ -1,102 +1,134 @@
 # -*- coding: utf-8 -*-
 """
-MÓDULO DE AGRUPAMIENTO (CLUSTERING) - ARCHXP.AI
------------------------------------------------
+MÓDULO DE AGRUPAMIENTO (CLUSTERING) - ARCHXP.AI (v2.0 - Vectorial)
+------------------------------------------------------------------
 Responsabilidad: Analizar un conjunto de documentos pendientes y agruparlos
-por similitud de contenido antes de la categorización final. Esto asegura
-que documentos similares reciban la misma categoría y título.
+por similitud semántica usando sus embeddings vectoriales. Esto asegura
+que documentos similares reciban la misma sugerencia de organización.
+
+Reemplaza la lógica de MinHash/Jaccard.
 """
 
 import json
 import logging
 from collections import defaultdict
-from archxp_logic import FolderLogic
 
-logger = logging.getLogger('archxp')
+import numpy as np
+try:
+    from sklearn.cluster import DBSCAN
+    SKLEARN_AVAILABLE = True
+except ImportError:
+    SKLEARN_AVAILABLE = False
+
+logger = logging.getLogger('archxp.cluster')
 
 class DocumentClusterer:
-    def __init__(self, db_manager, similarity_threshold=0.75):
-        self.db = db_manager
-        self.logic = FolderLogic(self.db)
-        self.threshold = similarity_threshold
+    """
+    Agrupa documentos utilizando sus embeddings y el algoritmo DBSCAN.
+    """
+    def __init__(self, db_manager, eps=0.3, min_samples=2):
+        """
+        Inicializa el clusterer.
 
-    def _calculate_jaccard(self, set1, set2):
-        """Calcula la similitud de Jaccard entre dos MinHash."""
-        intersection = len(set1.intersection(set2))
-        union = len(set1.union(set2))
-        return intersection / union if union > 0 else 0
+        Args:
+            db_manager: El gestor de la base de datos (actualmente no usado, pero mantenido por compatibilidad).
+            eps (float): La distancia máxima entre dos muestras para que una se considere
+                         en el vecindario de la otra. Parámetro clave de DBSCAN.
+            min_samples (int): El número de muestras en un vecindario para que un punto
+                               sea considerado como un punto central.
+        """
+        if not SKLEARN_AVAILABLE:
+            raise ImportError("La librería 'scikit-learn' no está instalada. Por favor, instálala con: pip install scikit-learn")
+        
+        self.db = db_manager
+        self.dbscan = DBSCAN(eps=eps, min_samples=min_samples, metric='cosine', algorithm='brute')
+        logger.info(f"DocumentClusterer inicializado con DBSCAN (eps={eps}, min_samples={min_samples}, metric=cosine).")
 
     def generate_clustered_suggestions(self, pending_docs):
         """
-        Proceso principal de clustering y generación de sugerencias consistentes.
-        pending_docs: Lista de diccionarios de la DB (id, file_name, smart_metadata, minhash_signature).
+        Proceso principal de clustering vectorial y generación de sugerencias consistentes.
+
+        Args:
+            pending_docs: Lista de diccionarios de la DB con al menos
+                          {'id', 'inferred_title', 'embedding_blob'}.
+
+        Returns:
+            Un diccionario {doc_id: suggestion_dict} con sugerencias de organización.
         """
         if not pending_docs:
             return {}
 
-        # Convertir sqlite3.Row a dicts para poder modificarlos.
-        # Los objetos Row son inmutables y causan un TypeError si se intentan modificar.
-        docs_list = [dict(doc) for doc in pending_docs]
+        logger.info(f"Iniciando clustering vectorial para {len(pending_docs)} documentos.")
 
-        logger.info(f"Iniciando análisis global de {len(docs_list)} documentos para clustering.")
-        
-        # Convertir MinHash de JSON string a sets para comparación
-        for doc in docs_list:
+        docs_with_embeddings = []
+        docs_without_embeddings = [] # Fallback para documentos sin vector
+
+        for doc_row in pending_docs:
+            doc = dict(doc_row) # Convertir sqlite3.Row a dict mutable
             try:
-                doc['minhash_set'] = set(json.loads(doc['minhash_signature']))
-            except (json.JSONDecodeError, TypeError):
-                doc['minhash_set'] = set()
-
-        # Lista para documentos que no forman clústeres (singletons)
-        singletons = []
-        # Set para llevar la cuenta de los IDs ya procesados en clústeres
-        clustered_doc_ids = set()
-
-        clusters = []
-        processed_ids = set()
-
-        # Algoritmo de clustering simple (agrupamiento secuencial)
-        for i, doc1 in enumerate(docs_list):
-            if doc1['id'] in processed_ids:
-                continue
+                # Deserializar el vector desde el blob
+                if doc.get('embedding_blob'):
+                    vector = np.array(json.loads(doc['embedding_blob']))
+                    if vector.ndim == 1 and vector.size > 0:
+                        docs_with_embeddings.append({'doc': doc, 'vector': vector})
+                        continue
+            except (json.JSONDecodeError, TypeError, ValueError) as e:
+                logger.warning(f"No se pudo decodificar el embedding para doc ID {doc['id']}. Tratado como singleton. Error: {e}")
             
-            current_cluster = [doc1]
-            processed_ids.add(doc1['id'])
+            # Si no hay embedding o falla la decodificación, va a la lista de fallback
+            docs_without_embeddings.append(doc)
 
-            for j in range(i + 1, len(docs_list)):
-                doc2 = docs_list[j]
-                if doc2['id'] in processed_ids:
-                    continue
-                
-                similarity = self._calculate_jaccard(doc1['minhash_set'], doc2['minhash_set'])
-                if similarity >= self.threshold:
-                    current_cluster.append(doc2)
-                    processed_ids.add(doc2['id'])
-            
-            if len(current_cluster) > 1:
-                clusters.append(current_cluster)
-                for doc in current_cluster:
-                    clustered_doc_ids.add(doc['id'])
+        if not docs_with_embeddings:
+            logger.warning("No se encontraron documentos con embeddings válidos para clusterizar.")
+            # Procesar solo los documentos sin embeddings como singletons
+            final_suggestions = {}
+            for doc in docs_without_embeddings:
+                suggestion = {'title': doc.get('inferred_title', 'Sin Título'), 'category': 'Individual'}
+                final_suggestions[doc['id']] = suggestion
+            return final_suggestions
 
-        # Identificar los singletons (documentos que no entraron en ningún clúster)
-        all_doc_ids = {doc['id'] for doc in docs_list}
-        singleton_ids = all_doc_ids - clustered_doc_ids
-        singletons = [doc for doc in docs_list if doc['id'] in singleton_ids]
-
-        # Generar sugerencias basadas en el prototipo de cada clúster
-        final_suggestions = {}
-        logger.info(f"Se encontraron {len(clusters)} clústeres y {len(singletons)} documentos únicos.")
-
-        for cluster in clusters:
-            # El primer documento del clúster actúa como "prototipo" o maestro.
-            # Su sugerencia se aplicará a todos los miembros del clúster.
-            prototype = cluster[0] 
-            prototype_suggestion = self.logic.suggest_organization(prototype['file_name'], prototype['smart_metadata'])
-            for doc in cluster:
-                final_suggestions[doc['id']] = prototype_suggestion
+        # Preparar datos para DBSCAN
+        embedding_matrix = np.array([item['vector'] for item in docs_with_embeddings])
         
-        # Generar sugerencias para los documentos únicos
-        for doc in singletons:
-            final_suggestions[doc['id']] = self.logic.suggest_organization(doc['file_name'], doc['smart_metadata'])
+        # Ejecutar clustering
+        logger.debug(f"Ejecutando DBSCAN sobre una matriz de {embedding_matrix.shape}")
+        cluster_labels = self.dbscan.fit_predict(embedding_matrix)
 
+        # Agrupar documentos por clúster
+        clusters = defaultdict(list)
+        for i, label in enumerate(cluster_labels):
+            clusters[label].append(docs_with_embeddings[i]['doc'])
+
+        final_suggestions = {}
+        logger.info(f"DBSCAN encontró {len(clusters) - (1 if -1 in clusters else 0)} clústeres y {len(clusters.get(-1, []))} outliers.")
+
+        # Generar sugerencias para cada clúster
+        for label, docs_in_cluster in clusters.items():
+            if label == -1:
+                # Estos son outliers (ruido) según DBSCAN, se tratan como singletons
+                docs_without_embeddings.extend(docs_in_cluster)
+                continue
+
+            # Para un clúster válido, usar el primer documento como prototipo
+            prototype = docs_in_cluster[0]
+            # La sugerencia se basa en el título ya inferido del prototipo
+            prototype_suggestion = {
+                'title': prototype.get('inferred_title', f'Clúster de Documentos {label}'),
+                'category': 'Agrupado Semánticamente' # Categoría genérica para clústeres
+            }
+            
+            logger.debug(f"Clúster {label} ({len(docs_in_cluster)} docs) usará la sugerencia del prototipo ID {prototype['id']}: '{prototype_suggestion['title']}'")
+
+            for doc in docs_in_cluster:
+                final_suggestions[doc['id']] = prototype_suggestion
+
+        # Generar sugerencias para todos los singletons (outliers + sin embedding)
+        for doc in docs_without_embeddings:
+            suggestion = {
+                'title': doc.get('inferred_title', 'Documento Individual'),
+                'category': 'Individual'
+            }
+            final_suggestions[doc['id']] = suggestion
+            
+        logger.info(f"Generadas {len(final_suggestions)} sugerencias en total.")
         return final_suggestions

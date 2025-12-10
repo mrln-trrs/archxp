@@ -14,6 +14,7 @@ Responsabilidades:
 """
 
 import spacy
+import os
 import logging
 from collections import defaultdict
 from archxp_types import UniversalDocument
@@ -46,9 +47,15 @@ class SemanticEngine:
         """
         if SemanticEngine._nlp is None:
             try:
-                logger.info("Cargando modelo de lenguaje 'es_core_news_md'...")
-                SemanticEngine._nlp = spacy.load('es_core_news_md')
-                logger.info("Modelo de lenguaje cargado exitosamente.")
+                # Intenta cargar desde ruta relativa si empaquetas la app
+                local_spacy_path = os.path.join(os.getcwd(), 'assets', 'models', 'es_core_news_md')
+
+                if os.path.exists(local_spacy_path):
+                    logger.info("Cargando SpaCy local...")
+                    SemanticEngine._nlp = spacy.load(local_spacy_path)
+                else:
+                    logger.info("Cargando SpaCy de sistema/cache...")
+                    SemanticEngine._nlp = spacy.load('es_core_news_md')
             except OSError:
                 logger.critical("El modelo 'es_core_news_md' de SpaCy no está instalado.")
                 raise ImportError("Por favor, instala el modelo ejecutando: python -m spacy download es_core_news_md")

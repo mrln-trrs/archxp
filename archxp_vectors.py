@@ -13,6 +13,7 @@ Responsabilidades:
 """
 
 import logging
+import os
 from typing import List, Dict, Any
 
 import numpy as np
@@ -51,13 +52,24 @@ class VectorMemory:
             )
 
         if VectorMemory._model is None:
+            # 1. Definir ruta local
+            local_model_path = os.path.join(os.getcwd(), 'assets', 'models', MODEL_NAME)
+
             try:
-                logger.info(f"Cargando modelo de embeddings '{MODEL_NAME}'...")
-                VectorMemory._model = SentenceTransformer(MODEL_NAME)
+                if os.path.exists(local_model_path):
+                    logger.info(f"Cargando modelo offline desde: {local_model_path}")
+                    VectorMemory._model = SentenceTransformer(local_model_path)
+                else:
+                    logger.warning(f"Modelo local no encontrado en {local_model_path}. Intentando descargar...")
+                    VectorMemory._model = SentenceTransformer(MODEL_NAME)
+
+                    # Opcional: Guardar para la próxima
+                    # VectorMemory._model.save(local_model_path)
+
                 logger.info("Modelo de embeddings cargado exitosamente.")
             except Exception as e:
-                logger.critical(f"No se pudo cargar el modelo '{MODEL_NAME}'. Error: {e}")
-                raise IOError(f"Fallo al cargar el modelo '{MODEL_NAME}'. Verifica tu conexión o la caché de modelos.")
+                logger.critical(f"Error fatal cargando modelo: {e}")
+                raise
 
     def vectorize(self, text: str) -> List[float]:
         """

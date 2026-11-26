@@ -1,0 +1,21 @@
+# Archxp: Python 3.12 o superior (numpy 2.5 lo exige), pensado para Windows.
+# En Linux, para evitar la rueda de torch con CUDA, instalar antes:
+#   pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+
+# Interfaz
+PySide6==6.12.0
+
+# Lectura de PDF
+PyMuPDF==2.2
+
+# NLP
+spacy==3.8.18
+es_core_news_md @ https://github.com/explosion/spacy-models/releases/download/es_core_news_md-3.8.0/es_core_news_md-3.8.0-py3-none-any.whl
+nltk==3.10.4
+
+# Embeddings y agrupamiento
+torch==2.15.0
+transformers==5.24.1
+sentence-transformers==6.3.0
+scikit-learn==1.9.1
+numpy==2.5.5

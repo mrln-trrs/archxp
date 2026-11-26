@@ -1,3 +1,21 @@
-/__pycache__/
-/.venv/
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Datos locales de la aplicación
 archxp_core.db
+archxp_core.db-journal
+test_migration.db
+*.log
+
+# Modelos descargados (no se versionan)
+assets/models/
+
+# Sistema / editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
